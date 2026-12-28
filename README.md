@@ -133,7 +133,9 @@ Retourne la limite d'amperage actuelle.
 
 #### `POST /api/power`
 
-Modifie la limite d'amperage (0-80A). Peut etre change **pendant la charge**.
+Modifie la limite d'amperage. Peut etre change **pendant la charge**.
+
+Valeurs acceptees : `0` (pas de courant) ou de `5` a la limite materielle de l'EVSE (`powerHardwareLimit`). Toute autre valeur, ou un body sans `action`, renvoie une erreur HTTP 400 et rien n'est ecrit sur l'EVSE.
 
 **Body :**
 ```json
@@ -159,7 +161,7 @@ Endpoint multi-usage par query parameters :
 |-----------|--------|-------------|
 | `chargeon` | `yes` | Demarrer la charge |
 | `chargeoff` | `yes` | Arreter la charge |
-| `amperage` | `0-80` | Regler l'amperage |
+| `amperage` | `0` ou `5` a limite materielle | Regler l'amperage (valeur invalide ignoree) |
 | `modbus` | `0` / `1` | Activer/desactiver le Modbus |
 | `status` | `0-5` | Forcer un statut EVSE |
 | `register` | `<reg>&value=<val>` | Ecriture directe dans un registre Modbus |
@@ -167,7 +169,7 @@ Endpoint multi-usage par query parameters :
 | `wifienable` | `0` / `1` | Activer/desactiver le WiFi |
 | `relay` | `on` / `off` / `toggle` | Controle du relais |
 | `clearall` | `yes` | RAZ des statistiques |
-| `setConsumption` | `<value>` | Definir le compteur de consommation |
+| `setConsumption` | `<value>` | Definir le compteur de consommation total, en Wh |
 
 Exemples :
 ```

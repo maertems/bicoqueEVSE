@@ -22,11 +22,11 @@
 
 // Instantiate ModbusMaster object as slave ID 1
 ModbusMaster232 node(1);
-// ModBus is a complet new lib. add sofwareserial to use serial1 Corresponding to RX0(GPIO3) and TX0(GPIO1) in board
+// Modbus RTU use SoftwareSerial (see ModbusMaster232 lib) : RX = D7 (GPIO13) / TX = D8 (GPIO15)
 
 // firmware version
 #define SOFT_NAME "bicoqueEVSE"
-#define SOFT_VERSION "1.5.16"
+#define SOFT_VERSION "1.5.17"
 #define SOFT_DATE "2026-12-28"
 #define EVSE_VERSION 10
 
@@ -62,7 +62,7 @@ char* evseStatusName[] = { "n/a", "Waiting Car", "Car Connected", "Charging", "C
 #define EVSE_STATUS_NAME_COUNT 6
 String evseRegisters[29]; // indicate the number of registers
 int registers[] = { 1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 2000, 2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008, 2009, 2010, 2011, 2012, 2013, 2014, 2015, 2016, 2017 };
-int simpleEvseVersion ; // need to have it to check a begining and not start if it's not the same
+int simpleEvseVersion ; // need to have it to check a beginning and not start if it's not the same
 int evseCurrentLimit  = 0;
 int evsePowerOnLimit  = 0;
 int evseHardwareLimit = 0;
@@ -71,8 +71,10 @@ int evseStatusLast    = 0; // last status handled by loop(). evseStatus can be c
 int evseEnable        = 0;
 int evseStatusCounter = 0;
 int evseConnectionProblem = 0;
+#define EVSE_MIN_AMPS 5   // lowest amperage accepted (0 is also accepted : no power)
+#define EVSE_MAX_AMPS 80  // used only if hardware limit is unknown
 #define EVSE_ACTIVE 0
-#define EVSE_DISACTIVE 1
+#define EVSE_INACTIVE 1
 
 // Json allocation
 //-- For all http API paramerters
@@ -128,7 +130,7 @@ config softConfig;
 // Button switch
 int inPin = 12; // D6
 int buttonCounter = 0;
-int buttonPressed = 0; //When a button just pressed, do not continue to thik it's pressed. Need to release button to restart counter
+int buttonPressed = 0; //When a button just pressed, do not continue to think it's pressed. Need to release button to restart counter
 
 
 // Module
@@ -142,7 +144,7 @@ int sleepMode      = 0;
 LiquidCrystal_I2C lcd(0x27, 20, 4); // set the LCD address to 0x27 for a 20 chars and 4 line display
 
 // Relay install on v3.3 / GND / D5
-int relayOutput = D5; // set to 0 if disactive
+int relayOutput = D5; // set to 0 if not used
 
 
 
@@ -151,10 +153,8 @@ int relayOutput = D5; // set to 0 if disactive
 // screen default page
 int page = 0;
 
-// Menu setings
-//char* menu1[] = { "SETINGS", "Amperage","AutoStart","Infos","Consommation","Wifi","Exit" } ;
-//char* menu1[] = { "SETINGS", "Amperage","AutoStart","Infos","Consommation","Wifi","Exit" } ;
-char* menu1[] = { "SETINGS", "Amperage", "AutoStart", "Infos", "Wifi", "Reboot", "Exit" } ;
+// Menu settings
+char* menu1[] = { "SETTINGS", "Amperage", "AutoStart", "Infos", "Wifi", "Reboot", "Exit" } ;
 char* menu2[] = { "WIFI", "Activation", "Reset", "Back" } ;
 //char* menu3[] = { "CONSOMMATION","Sur 24h","Sur 30 jours","Total","Back" };
 
@@ -174,7 +174,6 @@ char menuValue[30];
 
 // current consumptions
 #define AC_POWER 230
-int consumptions[31] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 unsigned long consumptionLastTime = 0; // millis() of last compute. 0 = not charging
 float consumptionCounter   = 0;
 int consumptionActual      = 0;
@@ -201,36 +200,36 @@ String wifiScan(void)
 {
   String st;
   int n = WiFi.scanNetworks();
-  Serial.println("scan done");
+  Serial.println(F("scan done"));
   if (n == 0)
-    Serial.println("no networks found");
+    Serial.println(F("no networks found"));
   else
   {
     Serial.print(n);
-    Serial.println(" networks found");
+    Serial.println(F(" networks found"));
     st = "<ol>";
     for (int i = 0; i < n; ++i)
     {
       // Print SSID and RSSI for each network found
-      st += "<li>";
+      st += F("<li>");
       st += WiFi.SSID(i);
-      st += " (";
+      st += F(" (");
       st += WiFi.RSSI(i);
-      st += ")";
+      st += F(")");
       st += (WiFi.encryptionType(i) == ENC_TYPE_NONE) ? " " : "*";
-      st += "</li>";
+      st += F("</li>");
       Serial.print(i + 1);
-      Serial.print(": ");
+      Serial.print(F(": "));
       Serial.print(WiFi.SSID(i));
-      Serial.print(" (");
+      Serial.print(F(" ("));
       Serial.print(WiFi.RSSI(i));
-      Serial.print(")");
+      Serial.print(F(")"));
       Serial.println((WiFi.encryptionType(i) == ENC_TYPE_NONE) ? " " : "*");
       delay(10);
     }
-    st += "</ol>";
+    st += F("</ol>");
   }
-  Serial.println("");
+  Serial.println(F(""));
   delay(100);
 
   return st;
@@ -255,7 +254,7 @@ int wifiPower()
 // ********************************************
 int menuGetFromAction(void)
 {
-  Serial.print("Debug menu: menuValue : "); Serial.println(menuValue);
+  Serial.print(F("Debug menu: menuValue : ")); Serial.println(menuValue);
 
   if (menuStatus >= 100 && menuStatus < 200) // AMPERAGE
   {
@@ -415,8 +414,8 @@ void getMenu(int action)
       menuToPrint[i] = evseRegisters[i];
       if (DEBUG > 0)
       {
-        Serial.print("pointer address : "); Serial.println((long)&menuToPrint[i]);
-        Serial.print(i); Serial.print(" ----> "); Serial.println(menuToPrint[i]);
+        Serial.print(F("pointer address : ")); Serial.println((long)&menuToPrint[i]);
+        Serial.print(i); Serial.print(F(" ----> ")); Serial.println(menuToPrint[i]);
       }
     }
     valueSelecting = 3;
@@ -455,10 +454,10 @@ void getMenu(int action)
     {
       char temp2[18] = "                 ";
       int tempLength = menuToPrint[i].length();
-      int lenghToAdd = 17 - tempLength; // align on right
-      lenghToAdd = 1; // align on left
+      int lengthToAdd = 17 - tempLength; // align on right
+      lengthToAdd = 1; // align on left
       for (int j = 0; j < tempLength ; j++) {
-        temp2[(j + lenghToAdd)] = menuToPrint[i][j];
+        temp2[(j + lengthToAdd)] = menuToPrint[i][j];
       }
 
       if (screenCursor < 4)
@@ -482,9 +481,9 @@ void getMenu(int action)
   {
     char temp2[20] = "                   ";
     int tempLength = menuToPrint[(menuStatus - menuTemp)].length();
-    int lenghToAdd = 19 - tempLength;
+    int lengthToAdd = 19 - tempLength;
     for (int j = 0; j < tempLength ; j++) {
-      temp2[(j + lenghToAdd)] = menuToPrint[(menuStatus - menuTemp)][j];
+      temp2[(j + lengthToAdd)] = menuToPrint[(menuStatus - menuTemp)][j];
     }
     lcd.setCursor(0, 1);
     lcd.print(temp2);
@@ -495,9 +494,9 @@ void getMenu(int action)
     {
       char temp2[22] = "";
       int tempLength = menuToPrint[i].length(); //strlen(menuToPrint[i]);
-      int lenghToAdd = 21 - tempLength;
+      int lengthToAdd = 21 - tempLength;
       for (int j = 0; j < tempLength ; j++) {
-        temp2[(j + lenghToAdd)] = menuToPrint[i][j];
+        temp2[(j + lengthToAdd)] = menuToPrint[i][j];
       }
 
 
@@ -519,7 +518,7 @@ void getMenu(int action)
     {
       lcd.setCursor(0, (i - beginArray));
       lcd.print(menuToPrint[i]);
-      Serial.print("menu debug = "); Serial.print(i); Serial.print("  --  "); Serial.println(menuToPrint[i]);
+      Serial.print(F("menu debug = ")); Serial.print(i); Serial.print(F("  --  ")); Serial.println(menuToPrint[i]);
     }
 
     menuStatus = menuTemp + beginArray + 4;
@@ -571,18 +570,18 @@ void evseAllInfo()
     int registerResult = node.getResponseBuffer(0);
     String tempValue = "";
     tempValue += registers[i] ;
-    tempValue += " : ";
+    tempValue += F(" : ");
     tempValue += registerResult ;
     evseRegisters[i] = tempValue;
 
     if (i == 2)
     {
-      String messageToLog = "Read register : "; messageToLog += registers[i]; messageToLog += " - value : "; messageToLog += registerResult ;
+      String messageToLog = "Read register : "; messageToLog += registers[i]; messageToLog += F(" - value : "); messageToLog += registerResult ;
       logger(messageToLog);
     }
     if (DEBUG)
     {
-      Serial.print("Debug : "); Serial.println(evseRegisters[i]);
+      Serial.print(F("Debug : ")); Serial.println(evseRegisters[i]);
       delay(100);
     }
   }
@@ -590,7 +589,7 @@ void evseAllInfo()
   {
     for (int i = 0; i < 20; i++) {
       Serial.print(i);
-      Serial.print(" - ");
+      Serial.print(F(" - "));
       Serial.println(evseRegisters[i]);
     }
   }
@@ -627,38 +626,65 @@ void evseEnableCheck()
     evseEnable = 255;
   }
 }
-void evseUpdatePower(int power)
+// Amperage accepted : 0 (no power) or from EVSE_MIN_AMPS to the hardware limit of the EVSE
+bool evsePowerIsValid(int power)
 {
+  int maxPower = evseHardwareLimit;
+  if (maxPower <= 0) { maxPower = EVSE_MAX_AMPS; }
+
+  if (power == 0) { return true; }
+  return (power >= EVSE_MIN_AMPS && power <= maxPower);
+}
+// Parse an amperage given as text. Return -1 if it is not a number
+int evsePowerParse(String value)
+{
+  value.trim();
+  if (value.length() == 0 || value.length() > 3) { return -1; }
+  for (unsigned int i = 0; i < value.length(); i++)
+  {
+    if (!isDigit(value.charAt(i))) { return -1; }
+  }
+  return value.toInt();
+}
+bool evseUpdatePower(int power)
+{
+  if (!evsePowerIsValid(power))
+  {
+    Serial.print(F("Amperage refused : ")); Serial.println(power);
+    return false;
+  }
 
   evseWrite("currentLimit", power);
   evseCurrentLimit = power;
   
   evseWrite("powerOn", power);
   evsePowerOnLimit = power;
+
+  return true;
 }
 void evseWrite(String evseRegister, int value)
 {
    int RegisterToWriteIn;
    if (evseRegister == "currentLimit")
    {
-        Serial.print("Current limit : "); Serial.println(value);
+        Serial.print(F("Current limit : ")); Serial.println(value);
         RegisterToWriteIn = 1000;
    }
    else if (evseRegister == "powerOn")
    {
-        Serial.print("Power On : "); Serial.println(value);
+        Serial.print(F("Power On : ")); Serial.println(value);
         RegisterToWriteIn = 2000;
    }
    else if (evseRegister == "modbus")
    {
-        Serial.print("Set Modbus communication : "); Serial.println(value);
+        Serial.print(F("Set Modbus communication : ")); Serial.println(value);
         RegisterToWriteIn = 2001;
    }
    else if (evseRegister == "minAmpsValue")
    {
         // value can be 0-1-2-3-4-5
         // default 5. Need to set 0 for set currentLimit to 0A
-        Serial.print("authorize min Amp : "); Serial.println(value);
+        Serial.print(F("authorize min Amp : ")); Serial.println(value);
         RegisterToWriteIn = 2002; 
    }
    else if (evseRegister == "evseStatus")
@@ -670,7 +696,7 @@ void evseWrite(String evseRegister, int value)
                 if (relayOutput)
                 {
                    // There is a bug in simpleEVSE. If the EVSE is disable and the car
-                   // is plug for more than 15 mins, when we active the EVSE, nothing append.
+                   // is plug for more than 15 mins, when we active the EVSE, nothing happens.
                    // So we will cut the link between EVSE and CAR for 2 sec for init.
 
 		   evseStatusCheck();
@@ -683,29 +709,29 @@ void evseWrite(String evseRegister, int value)
                    }
                 }
 	}
-	else if (value == EVSE_DISACTIVE)
+	else if (value == EVSE_INACTIVE)
         {
-                // valueToWrite = 8192; //-- disactive EVSE after charge
-                valueToWrite = 16384; //-- disactive EVSE
+                // valueToWrite = 8192; //-- disable EVSE after charge
+                valueToWrite = 16384; //-- disable EVSE
         }
 	else
 	{
-		Serial.println("evseStatus not correct");
+		Serial.println(F("evseStatus not correct"));
 		return;
 	}
 
 	value = valueToWrite;
-	Serial.print("evseStatus, witre value into 2005 register : "); Serial.println(value);
+	Serial.print(F("evseStatus, write value into 2005 register : ")); Serial.println(value);
 	RegisterToWriteIn = 2005;
    }
    else
    {
 
-    Serial.println("No register given... exit");
+    Serial.println(F("No register given... exit"));
     return;
   }
 
-  String messageToLog = "Write register : "; messageToLog += RegisterToWriteIn; messageToLog += " - value : "; messageToLog += value ;
+  String messageToLog = "Write register : "; messageToLog += RegisterToWriteIn; messageToLog += F(" - value : "); messageToLog += value ;
   logger(messageToLog);
 
   node.setTransmitBuffer(0, value);
@@ -733,9 +759,9 @@ int checkButton()
     // button need to be released to count again
     if (buttonPressed == 0)
     {
-      Serial.println("Button press");
+      Serial.println(F("Button press"));
       buttonCounter++;
-      Serial.print("Count : "); Serial.println(buttonCounter);
+      Serial.print(F("Count : ")); Serial.println(buttonCounter);
       delay(100);
       if (buttonCounter > 3)
       {
@@ -754,7 +780,7 @@ int checkButton()
     if (buttonCounter > 0)
     {
       // Short press
-      Serial.println("Reset counter");
+      Serial.println(F("Reset counter"));
       buttonCounter = 0;
       pressType = 1;
     }
@@ -781,7 +807,7 @@ void consumptionSave()
   serializeJson(jsonConsumption, dataJsonConsumption);
 
   if (DEBUG) {
-    Serial.print("write consumption : ");
+    Serial.print(F("write consumption : "));
     Serial.println(dataJsonConsumption);
   }
 
@@ -825,9 +851,9 @@ bool configSave()
   
   if (DEBUG) 
   {
-    Serial.print("write config : ");
+    Serial.print(F("write config : "));
     Serial.println(dataJsonConfig);
-    Serial.print("Return of write : "); Serial.println(fnret);
+    Serial.print(F("Return of write : ")); Serial.println(fnret);
   }
 
   return fnret;
@@ -843,7 +869,7 @@ bool configRead(config &ConfigTemp, char *fileName )
   DeserializationError jsonError = deserializeJson(jsonConfig, dataJsonConfig);
   if (jsonError)
   {
-    Serial.println("Got Error when deserialization : "); //Serial.println(jsonError);
+    Serial.println(F("Got Error when deserialization : ")); //Serial.println(jsonError);
     Serial.print(F("deserializeJson() failed: "));
     Serial.println(jsonError.c_str());
     return false;
@@ -870,20 +896,20 @@ bool configRead(config &ConfigTemp, char *fileName )
 
 void configDump(config ConfigTemp)
 {
-  Serial.println("wifi data :");
-  Serial.print("  - enable : "); Serial.println(ConfigTemp.wifi.enable);
-  Serial.print("  - prefered : "); Serial.println(ConfigTemp.wifi.prefered);
-  Serial.print("  - nextRecord : "); Serial.println(ConfigTemp.wifi.nextRecord);
-  Serial.println("   - list:");
+  Serial.println(F("wifi data :"));
+  Serial.print(F("  - enable : ")); Serial.println(ConfigTemp.wifi.enable);
+  Serial.print(F("  - prefered : ")); Serial.println(ConfigTemp.wifi.prefered);
+  Serial.print(F("  - nextRecord : ")); Serial.println(ConfigTemp.wifi.nextRecord);
+  Serial.println(F("   - list:"));
   for (int i=0; i < WIFINUMBER ; i++)
   {
-    Serial.print("    - "); Serial.print(softConfig.wifi.list[i].ssid); Serial.print(" / "); Serial.println(softConfig.wifi.list[i].password);
+    Serial.print(F("    - ")); Serial.print(softConfig.wifi.list[i].ssid); Serial.print(F(" / ")); Serial.println(softConfig.wifi.list[i].password);
   }
-  Serial.println("evse data :");
-  Serial.print("  - autostart : "); Serial.println(ConfigTemp.evse.autoStart);
-  Serial.println("General data :");
-  Serial.print("  - alreadyStart : "); Serial.println(ConfigTemp.alreadyStart);
-  Serial.print("  - softName : "); Serial.println(ConfigTemp.softName);
+  Serial.println(F("evse data :"));
+  Serial.print(F("  - autostart : ")); Serial.println(ConfigTemp.evse.autoStart);
+  Serial.println(F("General data :"));
+  Serial.print(F("  - alreadyStart : ")); Serial.println(ConfigTemp.alreadyStart);
+  Serial.print(F("  - softName : ")); Serial.println(ConfigTemp.softName);
 }
 
 
@@ -898,7 +924,7 @@ void configDump(config ConfigTemp)
 
 void screenDefault(int page)
 {
-  Serial.println("enter screen default");
+  Serial.println(F("enter screen default"));
 
   lcd.clear();
   lcd.home();
@@ -907,7 +933,7 @@ void screenDefault(int page)
   String statusLine1;
   String statusLine2;
 
-  Serial.print("evseStatus : "); Serial.println(evseStatus);
+  Serial.print(F("evseStatus : ")); Serial.println(evseStatus);
 
   switch (evseStatus)
   {
@@ -948,13 +974,13 @@ void screenDefault(int page)
       lcd.print(statusLine3);
       break;
     case 1:
-      lcd.setCursor(0, 0); lcd.print("Wifi Power : "); lcd.print(WiFi.RSSI());
-      lcd.setCursor(0, 1); lcd.print("IP: "); lcd.print(ip);
-      lcd.setCursor(0, 2); lcd.print("Amps : "); lcd.print(evseCurrentLimit); lcd.print("A");
-      lcd.setCursor(0, 3); lcd.print("Conso: "); lcd.print(int(consumptionTotal / 1000)); lcd.print("kWh");
+      lcd.setCursor(0, 0); lcd.print(F("Wifi Power : ")); lcd.print(WiFi.RSSI());
+      lcd.setCursor(0, 1); lcd.print(F("IP: ")); lcd.print(ip);
+      lcd.setCursor(0, 2); lcd.print(F("Amps : ")); lcd.print(evseCurrentLimit); lcd.print(F("A"));
+      lcd.setCursor(0, 3); lcd.print(F("Conso: ")); lcd.print(int(consumptionTotal / 1000)); lcd.print(F("kWh"));
       break;
     case 2:
-      lcd.setCursor(0, 2); lcd.print("   SETTINGS");
+      lcd.setCursor(0, 2); lcd.print(F("   SETTINGS"));
       break;
   }
 }
@@ -964,25 +990,25 @@ void screenDefault(int page)
 // ********************************************
 void webRoot() {
   String message = "<!DOCTYPE HTML>";
-  message += "<html>";
+  message += F("<html>");
 
-  message += "Bicoque EVSE v";
+  message += F("Bicoque EVSE v");
   message += SOFT_VERSION;
-  message += " <a href='/reload'>reload</a> ";
-  message += "<br><br>";
+  message += F(" <a href='/reload'>reload</a> ");
+  message += F("<br><br>");
 
-  message += "Hardware Limit : "; message += evseHardwareLimit; message += "A<br>";
-  message += "On power on Limit : "; message += evsePowerOnLimit; message += "A<br>";
-  message += "Actual Limit : "; message += evseCurrentLimit; message += "A<br>";
-  message += "EVSE status : ";
+  message += F("Hardware Limit : "); message += evseHardwareLimit; message += F("A<br>");
+  message += F("On power on Limit : "); message += evsePowerOnLimit; message += F("A<br>");
+  message += F("Actual Limit : "); message += evseCurrentLimit; message += F("A<br>");
+  message += F("EVSE status : ");
   message += evseGetStatusName( evseStatus );
-  message += "<br><br>";
+  message += F("<br><br>");
 
-  message += "Wifi power : "; message += WiFi.RSSI(); message += "<br>";
-  message += "Wifi power : "; message += wifiPower(); message += "<br>";
-  message += "<br>";
+  message += F("Wifi power : "); message += WiFi.RSSI(); message += F("<br>");
+  message += F("Wifi power : "); message += wifiPower(); message += F("<br>");
+  message += F("<br>");
 
-  message += "</html>";
+  message += F("</html>");
   server.send(200, "text/html", message);
 }
 
@@ -993,27 +1019,27 @@ void webDebug()
   evseAllInfo();
 
   String message = "<!DOCTYPE HTML>";
-  message += "<html>";
+  message += F("<html>");
 
-  message += "Bicoque EVSE - debug -<a href='/reload'>reload</a> ";
-  message += "<br><br>\n";
+  message += F("Bicoque EVSE - debug -<a href='/reload'>reload</a> ");
+  message += F("<br><br>\n");
 
   int itemsToPrint = NUMITEMS(evseRegisters);
   for ( int i = 0 ; i < itemsToPrint ; i++)
   {
-    message += evseRegisters[i]; message += "<br>\n";
+    message += evseRegisters[i]; message += F("<br>\n");
   }
-  message += "<br>\n";
+  message += F("<br>\n");
 
-  message += "<form action='/write' method='GET'>Amperage (0-80): <input type=text name=amperage><input type=submit></form><br>\n";
-  message += "<form action='/write' method='GET'>Modbus (0-1) : <input type=text name=modbus><input type=submit></form><br>\n";
-  message += "<form action='/write' method='GET'>Raw write : Register : <input type=text name=register> / Value : <input type=text name=value><input type=submit></form><br>\n";
-  message += "<form action='/write' method='GET'>Start Charging: <input type=hidden name=chargeon value=yes><input type=submit></form><br>\n";
-  message += "<form action='/write' method='GET'>Stop Charging: <input type=hidden name=chargeoff value=yes><input type=submit></form><br>\n";
-  message += "<br><br>\n";
-  message += "<a href='/reboot'>Rebbot device</a><br>\n";
+  message += F("<form action='/write' method='GET'>Amperage (0 or 5 to hardware limit): <input type=text name=amperage><input type=submit></form><br>\n");
+  message += F("<form action='/write' method='GET'>Modbus (0-1) : <input type=text name=modbus><input type=submit></form><br>\n");
+  message += F("<form action='/write' method='GET'>Raw write : Register : <input type=text name=register> / Value : <input type=text name=value><input type=submit></form><br>\n");
+  message += F("<form action='/write' method='GET'>Start Charging: <input type=hidden name=chargeon value=yes><input type=submit></form><br>\n");
+  message += F("<form action='/write' method='GET'>Stop Charging: <input type=hidden name=chargeoff value=yes><input type=submit></form><br>\n");
+  message += F("<br><br>\n");
+  message += F("<a href='/reboot'>Reboot device</a><br>\n");
 
-  message += "</html>\n";
+  message += F("</html>\n");
   server.send(200, "text/html", message);
 }
 void webJsonInfo()
@@ -1021,36 +1047,38 @@ void webJsonInfo()
 
   long timestamp = int(millis() / 1000);
 
-  String message = "{\n  \"version\": \""; message += SOFT_VERSION; message += "\",\n";
-  //message += "  \"\": \""; message += ; message += "\",\n";
+  String message;
+  message.reserve(700);
+  message = "{\n  \"version\": \""; message += SOFT_VERSION; message += F("\",\n");
+  //message += F("  \"\": \""); message += ; message += F("\",\n");
 
-  message += "  \"powerHardwareLimit\": \""; message += evseHardwareLimit; message += "\",\n";
-  message += "  \"powerOn\": \""; message += evsePowerOnLimit; message += "\",\n";
-  message += "  \"currentLimit\": \""; message += evseCurrentLimit; message += "\",\n";
-  message += "  \"consumptionLastCharge\": \""; message += consumptionLastCharge ; message += "\",\n";
-  message += "  \"consumptionLastTime\": \""; message += consumptionLastTime ; message += "\",\n";
-  message += "  \"consumptionCounter\": \""; message += consumptionCounter ; message += "\",\n";
-  message += "  \"consumptions\": \""; message += consumptionTotal ; message += "\",\n";
-  message += "  \"consumptionActual\": \""; message += consumptionActual ; message += "\",\n";
-  message += "  \"wifiSignal\": \""; message += WiFi.RSSI(); message += "\",\n";
-  message += "  \"wifiPower\": \""; message += wifiPower() ; message += "\",\n";
-  message += "  \"uptime\": \""; message += timestamp ; message += "\",\n";
-  message += "  \"time\": \""; message += timeClient.getEpochTime() ; message += "\",\n";
-  message += "  \"statusName\": \""; message += evseGetStatusName( evseStatus ) ; message += "\",\n";
-  message += "  \"enable\": \""; message += evseEnable ; message += "\",\n";
+  message += F("  \"powerHardwareLimit\": \""); message += evseHardwareLimit; message += F("\",\n");
+  message += F("  \"powerOn\": \""); message += evsePowerOnLimit; message += F("\",\n");
+  message += F("  \"currentLimit\": \""); message += evseCurrentLimit; message += F("\",\n");
+  message += F("  \"consumptionLastCharge\": \""); message += consumptionLastCharge ; message += F("\",\n");
+  message += F("  \"consumptionLastTime\": \""); message += consumptionLastTime ; message += F("\",\n");
+  message += F("  \"consumptionCounter\": \""); message += consumptionCounter ; message += F("\",\n");
+  message += F("  \"consumptions\": \""); message += consumptionTotal ; message += F("\",\n");
+  message += F("  \"consumptionActual\": \""); message += consumptionActual ; message += F("\",\n");
+  message += F("  \"wifiSignal\": \""); message += WiFi.RSSI(); message += F("\",\n");
+  message += F("  \"wifiPower\": \""); message += wifiPower() ; message += F("\",\n");
+  message += F("  \"uptime\": \""); message += timestamp ; message += F("\",\n");
+  message += F("  \"time\": \""); message += timeClient.getEpochTime() ; message += F("\",\n");
+  message += F("  \"statusName\": \""); message += evseGetStatusName( evseStatus ) ; message += F("\",\n");
+  message += F("  \"enable\": \""); message += evseEnable ; message += F("\",\n");
 
 
-  message += "  \"status\": \""; message += evseStatus; message += "\"\n";
-  message += "}";
+  message += F("  \"status\": \""); message += evseStatus; message += F("\"\n");
+  message += F("}");
 
   server.send(200, "application/json", message);
 }
 void webReboot()
 {
   String message = "<!DOCTYPE HTML>";
-  message += "<html>";
-  message += "Rebbot in progress...<b>";
-  message += "</html>\n";
+  message += F("<html>");
+  message += F("Reboot in progress...<b>");
+  message += F("</html>\n");
   server.send(200, "text/html", message);
   delay(1000);
 
@@ -1070,8 +1098,8 @@ void webApiStatus()
 
   if ( server.method() == HTTP_GET )
   {
-    message += "\"value\":\""; message += statusToSend ; message += "\",";
-    message += "\"statusCar\":\""; message += evseGetStatusName( evseStatus ) ; message += "\"}";
+    message += F("\"value\":\""); message += statusToSend ; message += F("\",");
+    message += F("\"statusCar\":\""); message += evseGetStatusName( evseStatus ) ; message += F("\"}");
   }
   else
   {
@@ -1079,7 +1107,7 @@ void webApiStatus()
     DeserializationError error = deserializeJson(jsonBuffer, server.arg(0));
     if (error)
     {
-      message += "\"message\": \"JSON parsing failed!\"\n}\n";
+      message += F("\"message\": \"JSON parsing failed!\"\n}\n");
     }
     else
     {
@@ -1087,14 +1115,14 @@ void webApiStatus()
       if (actionValue == "on")
       {
         evseWrite("evseStatus", EVSE_ACTIVE);
-        message += "  \"msg\": \"Write on done : "; message += actionValue ; message += "\",\n";
+        message += F("  \"msg\": \"Write on done : "); message += actionValue ; message += F("\",\n");
       }
       if (actionValue == "off")
       {
-        evseWrite("evseStatus", EVSE_DISACTIVE);
-        message += "  \"msg\": \"Write off done : "; message += actionValue ; message += "\",\n";
+        evseWrite("evseStatus", EVSE_INACTIVE);
+        message += F("  \"msg\": \"Write off done : "); message += actionValue ; message += F("\",\n");
       }
-      message += "  \"action\": \""; message += actionValue ; message += "\"\n}\n";
+      message += F("  \"action\": \""); message += actionValue ; message += F("\"\n}\n");
     }
   }
 
@@ -1104,10 +1132,11 @@ void webApiStatus()
 void webApiPower()
 {
   String message = "{\n";
+  int httpCode   = 200;
 
   if ( server.method() == HTTP_GET )
   {
-    message += "  \"status\": \""; message += evseCurrentLimit ; message += "\"\n}\n";
+    message += F("  \"status\": \""); message += evseCurrentLimit ; message += F("\"\n}\n");
   }
   else
   {
@@ -1115,17 +1144,36 @@ void webApiPower()
     DeserializationError error = deserializeJson(jsonBuffer, server.arg(0));
     if (error)
     {
-      message += "\"message\": \"JSON parsing failed!\"\n}\n";
+      message += F("\"message\": \"JSON parsing failed!\"\n}\n");
     }
     else
     {
-      int actionValue = jsonBuffer["action"];
-      evseUpdatePower(actionValue);
-      message += "  \"action\": \""; message += actionValue ; message += "\"\n}\n";
+      // "action" is mandatory and must be a number (16 or "16")
+      JsonVariant action = jsonBuffer["action"];
+      int actionValue    = -1;
+      if (action.is<int>())
+      {
+        actionValue = action.as<int>();
+      }
+      else if (action.is<const char*>())
+      {
+        actionValue = evsePowerParse(action.as<const char*>());
+      }
+
+      if (actionValue >= 0 && evseUpdatePower(actionValue))
+      {
+        message += F("  \"action\": \""); message += actionValue ; message += F("\"\n}\n");
+      }
+      else
+      {
+        httpCode = 400;
+        message += F("  \"message\": \"Amperage not valid. Use 0 or a value between "); message += EVSE_MIN_AMPS;
+        message += F(" and "); message += evseHardwareLimit; message += F("\"\n}\n");
+      }
     }
   }
 
-  server.send(200, "application/json", message);
+  server.send(httpCode, "application/json", message);
 }
 
 
@@ -1141,13 +1189,13 @@ void webApiConfig()
 
 void webNotFound() {
   String message = "File Not Found\n\n";
-  message += "URI: ";
+  message += F("URI: ");
   message += server.uri();
-  message += "\nMethod: ";
+  message += F("\nMethod: ");
   message += (server.method() == HTTP_GET) ? "GET" : "POST";
-  message += "\nArguments: ";
+  message += F("\nArguments: ");
   message += server.args();
-  message += "\n";
+  message += F("\n");
   for (uint8_t i = 0; i < server.args(); i++) {
     message += " Name: " + server.argName(i) + " - Value: " + server.arg(i) + "\n";
   }
@@ -1203,46 +1251,52 @@ void webWrite()
 
   if (amp != "")
   {
-    message += "amp found\n";
-    int tempAmp = amp.toInt();
-    message += "amp = ";
-    message += tempAmp;
-    message += "\n";
-    message += "Update Power in normal state\n";
-    evseUpdatePower(tempAmp);
+    message += F("amp found\n");
+    int tempAmp = evsePowerParse(amp);
+    message += F("amp = ");
+    message += amp;
+    message += F("\n");
+    if (tempAmp >= 0 && evseUpdatePower(tempAmp))
+    {
+      message += F("Update Power in normal state\n");
+    }
+    else
+    {
+      message += F("Amperage not valid. Nothing done\n");
+    }
   }
 
   if (modbus != "")
   {
-    message += "modbus found : -"; message += modbus; message += "-\n";
+    message += F("modbus found : -"); message += modbus; message += F("-\n");
     evseWrite("modbus", modbus.toInt());
   }
   if (qstatus != "")
   {
-    message += "qstatus found : -"; message += qstatus; message += "-\n";
+    message += F("qstatus found : -"); message += qstatus; message += F("-\n");
     evseStatus = qstatus.toInt();
-    Serial.print("Set evseStatus to : "); Serial.println(evseStatus);
+    Serial.print(F("Set evseStatus to : ")); Serial.println(evseStatus);
   }
   if (chargeOn != "")
   {
-    message += "chargeOn found : -"; message += chargeOn; message += "-\n";
+    message += F("chargeOn found : -"); message += chargeOn; message += F("-\n");
     evseWrite("evseStatus", EVSE_ACTIVE);
   }
   if (chargeOff != "")
   {
-    message += "chargeOff found : -"; message += chargeOff; message += "-\n";
-    evseWrite("evseStatus", EVSE_DISACTIVE);
+    message += F("chargeOff found : -"); message += chargeOff; message += F("-\n");
+    evseWrite("evseStatus", EVSE_INACTIVE);
   }
   if (registerNumber != "" && value != "")
   {
-    message += "registerNumber found : -"; message += registerNumber ; message += "-\n";
+    message += F("registerNumber found : -"); message += registerNumber ; message += F("-\n");
     node.setTransmitBuffer(0, value.toInt());
     node.writeMultipleRegisters(registerNumber.toInt(), 1);
   }
 
   if (relay != "")
   {
-    message += "relay action found : -"; message += relay ; message += "-\n";
+    message += F("relay action found : -"); message += relay ; message += F("-\n");
     if (relayOutput)
     {
       if (relay == "off")
@@ -1279,35 +1333,38 @@ void webWrite()
 
   if (clearAll == "yes")
   {
-    message += "clear all stats. removed";
+    message += F("clear all stats. removed");
   }
 
   if (setConsumption != "")
   {
-    message += "Consumption set to "; message += setConsumption ; message += "-\n";
+    message += F("Consumption set to "); message += setConsumption ; message += F("-\n");
+    // Update the value in memory too, or it will be overwritten by the next save
+    consumptionTotal     = setConsumption.toInt();
+    consumptionTotalTemp = 0;
     jsonConsumption["lastCharge"] = consumptionLastCharge;
-    jsonConsumption["total"]      = setConsumption;
-    consumptionSave(); 
+    jsonConsumption["total"]      = consumptionTotal;
+    consumptionSave();
   }
 
-  Serial.println("Write done");
-  message += "Write done...\n";
+  Serial.println(F("Write done"));
+  message += F("Write done...\n");
   server.send(200, "text/plain", message);
 }
 void webInitRoot()
 {
   String wifiList = wifiScan();
   String message = "<!DOCTYPE HTML>";
-  message += "<html>";
+  message += F("<html>");
 
-  message += "Bicoque EVSE";
-  message += "<br><br>\n";
+  message += F("Bicoque EVSE");
+  message += F("<br><br>\n");
 
-  message += "Please configure your Wifi : <br>\n";
-  message += "<p>\n";
+  message += F("Please configure your Wifi : <br>\n");
+  message += F("<p>\n");
   message += wifiList;
-  message += "</p>\n<form method='get' action='setting'><label>SSID: </label><input name='ssid' length=32><input name='pass' length=64><input type='submit'></form>\n";
-  message += "</html>\n";
+  message += F("</p>\n<form method='get' action='setting'><label>SSID: </label><input name='ssid' length=32><input name='pass' length=64><input type='submit'></form>\n");
+  message += F("</html>\n");
   server.send(200, "text/html", message);
 }
 void webInitSetting()
@@ -1318,8 +1375,8 @@ void webInitSetting()
   String qpass = server.arg("pass");
   if (qsid.length() > 0 && qpass.length() > 0)
   {
-    Serial.print("Debug : qsid : ");Serial.println(qsid);
-    Serial.print("Debug : qpass : ");Serial.println(qpass);
+    Serial.print(F("Debug : qsid : "));Serial.println(qsid);
+    Serial.print(F("Debug : qpass : "));Serial.println(qpass);
     softConfig.wifi.list[softConfig.wifi.nextRecord ].ssid     = qsid;
     softConfig.wifi.list[softConfig.wifi.nextRecord ].password = qpass;
     softConfig.wifi.prefered                                   = softConfig.wifi.nextRecord;
@@ -1335,71 +1392,16 @@ void webInitSetting()
   {
     content = "{\"Error\":\"404 not found\"}";
     statusCode = 404;
-    Serial.println("Sending 404");
+    Serial.println(F("Sending 404"));
   }
   server.send(statusCode, "application/json", content);
 }
 
 
-void web_template()
-{
-
-  String index_html = R"rawliteral(
-<!DOCTYPE html>
-<html>
-<head>
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <link rel="stylesheet" href="https://maxcdn.bootstrapcdn.com/bootstrap/3.4.1/css/bootstrap.min.css">
-  <script src="https://ajax.googleapis.com/ajax/libs/jquery/3.5.1/jquery.min.js"></script>
-  <script src="https://maxcdn.bootstrapcdn.com/bootstrap/3.4.1/js/bootstrap.min.js"></script>
-
-  <link rel="stylesheet" href="https://use.fontawesome.com/releases/v5.7.2/css/all.css" integrity="sha384-fnmOCqbTlWIlj8LyTjo7mOUStjsKC4pOpQbqyi7RrhN7udi9RwhKkMHpvLbHG9Sr" crossorigin="anonymous">
-
-</head>
-<body>
-
-<div class="container" style="width: 80%; margin: auto;max-width: 564px">
-  <h2>bicoqueEVSE - configuration</h2>
-
-</div>
-</body>
-
-<script>
-function getData()
-{
-  var xhttp = new XMLHttpRequest();
-
-  xhttp.onreadystatechange = function()
-  {
-    if (this.readyState == 4 && this.status == 200)
-    {
-      const obj = JSON.parse(this.responseText);
-      // console.log(obj.version);
-      document.getElementById("hw_current").innerHTML = obj.powerHardwareLimit;
-
-    }
-  };
-  xhttp.open("GET", "/jsonInfo", true);
-  xhttp.send();
-}
-
-getData();
-setInterval(getData, 10000);
-
-</script>
-</html>
-)rawliteral";
-
-  server.send(200, "text/html", index_html);
-}
-
-
-
-
 void web_config()
 {
 
-  String html = R"rawliteral(
+  static const char html[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html>
 <head>
@@ -1574,7 +1576,7 @@ getData();
 
 )rawliteral";
 
-  server.send(200, "text/html", html);
+  server.send_P(200, "text/html", html);
 }
 
 
@@ -1584,7 +1586,7 @@ getData();
 void web_index()
 {
   
-  String index_html = R"rawliteral(
+  static const char index_html[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html>
 <head>
@@ -1785,7 +1787,7 @@ setInterval(getData, 10000);
 </html>
 )rawliteral";
 
-  server.send(200, "text/html", index_html);
+  server.send_P(200, "text/html", index_html);
 }
 
 
@@ -1798,21 +1800,21 @@ void updateWebServerFile(String fileName)
 
     if (DEBUG)
     {
-      Serial.print("updateWebServerFiles : Url for external use : "); Serial.println(urlTemp);
+      Serial.print(F("updateWebServerFiles : Url for external use : ")); Serial.println(urlTemp);
     }
 
     httpClient.begin(urlTemp);
     int httpResponseCode = httpClient.GET();
     if (httpResponseCode > 0)
     {
-      Serial.print("Size from file : "); Serial.println(httpClient.getSize());
+      Serial.print(F("Size from file : ")); Serial.println(httpClient.getSize());
 
       File file = SPIFFS.open(fileName, "w");
       int bytesWritten = httpClient.writeToStream(&file);
       file.close();
       httpClient.end();
 
-      Serial.print("BytesWritten : "); Serial.println(bytesWritten);
+      Serial.print(F("BytesWritten : ")); Serial.println(bytesWritten);
 
     }
 }
@@ -1871,7 +1873,7 @@ bool wifiConnectSsid(const char* ssid, const char* password)
   Serial.println(ssid);
   WiFi.begin(ssid, password);
   int c = 0;
-  Serial.println("Waiting for Wifi to connect");
+  Serial.println(F("Waiting for Wifi to connect"));
   while ( c < 80 ) {
     if (WiFi.status() == WL_CONNECTED) {
       return true;
@@ -1880,15 +1882,10 @@ bool wifiConnectSsid(const char* ssid, const char* password)
     Serial.print(WiFi.status());
     c++;
   }
-  Serial.println("");
-  Serial.println("Connect timed out");
+  Serial.println(F(""));
+  Serial.println(F("Connect timed out"));
   return false;
 }
-void wifiDisconnect()
-{
-  WiFi.mode( WIFI_OFF );
-}
-
 // Return true if at least one ssid is configured
 bool wifiHasConfig()
 {
@@ -1925,7 +1922,7 @@ void wifiStartAp()
 {
   if (wifiApActive) { return; }
 
-  if (DEBUG) { Serial.println("Wifi: start AP mode"); }
+  if (DEBUG) { Serial.println(F("Wifi: start AP mode")); }
   WiFi.mode(WIFI_AP_STA);
   WiFi.softAP(wifiApSsid);
   ip = WiFi.softAPIP();
@@ -1935,7 +1932,7 @@ void wifiStopAp()
 {
   if (!wifiApActive) { return; }
 
-  if (DEBUG) { Serial.println("Wifi: stop AP mode"); }
+  if (DEBUG) { Serial.println(F("Wifi: stop AP mode")); }
   WiFi.softAPdisconnect(true);
   wifiApActive = false;
 }
@@ -1943,11 +1940,11 @@ void wifiStopAp()
 // Called once from setup(). Can block (wait for scan and connection)
 void wifiSetup()
 {
-  if ( DEBUG ) { Serial.println("Enter wifi config"); }
+  if ( DEBUG ) { Serial.println(F("Enter wifi config")); }
   lcd.setCursor(1, 1);
-  lcd.print("wifi settings");
+  lcd.print(F("wifi settings"));
   lcd.setCursor(1, 2);
-  lcd.print("   connecting...");
+  lcd.print(F("   connecting..."));
 
   internetConnection = 0;
 
@@ -1959,7 +1956,7 @@ void wifiSetup()
 
   if (wifiHasConfig())
   {
-    // Wait the end of the scan launched at the begining of setup()
+    // Wait the end of the scan launched at the beginning of setup()
     unsigned long scanStart = millis();
     while (WiFi.scanComplete() == WIFI_SCAN_RUNNING && (millis() - scanStart) < WIFI_BOOT_SCAN_TIMEOUT)
     {
@@ -1970,36 +1967,36 @@ void wifiSetup()
     if (wifiFound > 0) { wifiIndex = wifiFindKnownNetwork(wifiFound); }
     WiFi.scanDelete();
 
-    if (DEBUG) { Serial.print("Wifi: networks found : "); Serial.println(wifiFound); }
+    if (DEBUG) { Serial.print(F("Wifi: networks found : ")); Serial.println(wifiFound); }
 
     if (wifiIndex >= 0)
     {
-      if (DEBUG) { Serial.print("Wifi: Connecting to '"); Serial.print(softConfig.wifi.list[wifiIndex].ssid); Serial.println("'"); }
+      if (DEBUG) { Serial.print(F("Wifi: Connecting to '")); Serial.print(softConfig.wifi.list[wifiIndex].ssid); Serial.println(F("'")); }
       WiFi.mode(WIFI_STA);
       WiFi.hostname(SOFT_NAME);
       internetConnection = wifiConnectSsid(softConfig.wifi.list[wifiIndex].ssid.c_str(), softConfig.wifi.list[wifiIndex].password.c_str());
     }
     else
     {
-      if (DEBUG) { Serial.println("Wifi: no configured ssid found"); }
+      if (DEBUG) { Serial.println(F("Wifi: no configured ssid found")); }
     }
   }
   else
   {
-    if (DEBUG) { Serial.println("Wifi config not present"); }
+    if (DEBUG) { Serial.println(F("Wifi config not present")); }
   }
 
   if (internetConnection)
   {
-    if (DEBUG) { Serial.println("WiFi connected"); }
-    lcd.print(" .. ok");
+    if (DEBUG) { Serial.println(F("WiFi connected")); }
+    lcd.print(F(" .. ok"));
     ip = WiFi.localIP();
   }
   else
   {
     // No wifi for now : standalone mode. wifiCheck() will retry in loop()
     lcd.setCursor(1, 2);
-    lcd.print("   standalone mode");
+    lcd.print(F("   standalone mode"));
     wifiStartAp();
     wifiLastScan = millis();
   }
@@ -2014,7 +2011,7 @@ void wifiCheck()
   // Wifi disabled into config : it was only enable for 10 minutes at startup
   if (softConfig.wifi.enable == 0 && wifiBootWindow && millis() > WIFI_BOOT_WINDOW)
   {
-    if (DEBUG) { Serial.println("Wifi: disabled into config. Shutdown"); }
+    if (DEBUG) { Serial.println(F("Wifi: disabled into config. Shutdown")); }
     WiFi.mode(WIFI_OFF);
     WiFi.disconnect();
 
@@ -2035,7 +2032,7 @@ void wifiCheck()
       wifiScanRunning    = false;
       wifiStopAp();
       ip = WiFi.localIP();
-      if (DEBUG) { Serial.print("Wifi: connected. IP : "); Serial.println(ip); }
+      if (DEBUG) { Serial.print(F("Wifi: connected. IP : ")); Serial.println(ip); }
     }
     return;
   }
@@ -2045,7 +2042,7 @@ void wifiCheck()
     // Wifi just lost. The SDK try to reconnect by itself, give it one interval before scanning
     internetConnection = 0;
     wifiLastScan       = millis();
-    if (DEBUG) { Serial.println("Wifi: connection lost"); }
+    if (DEBUG) { Serial.println(F("Wifi: connection lost")); }
   }
 
   // Wifi disabled and startup delay is over : nothing to do
@@ -2070,7 +2067,7 @@ void wifiCheck()
     if (wifiIndex >= 0)
     {
       // A configured ssid is visible : connect to it. Result is checked on next calls
-      if (DEBUG) { Serial.print("Wifi: ssid found, connecting to '"); Serial.print(softConfig.wifi.list[wifiIndex].ssid); Serial.println("'"); }
+      if (DEBUG) { Serial.print(F("Wifi: ssid found, connecting to '")); Serial.print(softConfig.wifi.list[wifiIndex].ssid); Serial.println(F("'")); }
       WiFi.hostname(SOFT_NAME);
       WiFi.begin(softConfig.wifi.list[wifiIndex].ssid.c_str(), softConfig.wifi.list[wifiIndex].password.c_str());
     }
@@ -2088,43 +2085,6 @@ void wifiCheck()
   }
 }
 
-// ---------------------------------
-// Wifi scan network
-// ---------------------------------
-void wifiScanNetworks()
-{
-  String st = "";
-  WiFi.scanNetworks(true,true);
-
-  while ( WiFi.scanComplete() == -1 )
-  {
-    // Wait end of scan
-    delay(1000);
-  }
-  Serial.println("scan done");
-  Serial.print(WiFi.scanComplete()); Serial.println(" networks found");
-
-  for (int i = 0; i < WiFi.scanComplete() ; ++i)
-  {
-      // Print SSID and RSSI for each network found
-      st += WiFi.SSID(i);
-      st += WiFi.RSSI(i);
-      st += (WiFi.encryptionType(i) == ENC_TYPE_NONE) ? " " : "*";
-      Serial.print(i + 1);
-      Serial.print(": ");
-      Serial.print(WiFi.SSID(i));
-      Serial.print(" (");
-      Serial.print(WiFi.RSSI(i));
-      Serial.print(")");
-      Serial.println((WiFi.encryptionType(i) == ENC_TYPE_NONE) ? " " : "*");
-  }
-}
-
-
-
-
-
-
 // --------------------------------
 // Update
 // --------------------------------
@@ -2135,7 +2095,7 @@ void updateCheck(bool displayScreen)
     if (displayScreen)
     {
       lcd.setCursor(1, 1);
-      lcd.print("check update       ");
+      lcd.print(F("check update       "));
       delay(1000);
     }
   
@@ -2146,33 +2106,33 @@ void updateCheck(bool displayScreen)
     }
 
     String updateUrl = UPDATE_URL;
-    Serial.println("Check for new update at : "); Serial.println(updateUrl);
+    Serial.println(F("Check for new update at : ")); Serial.println(updateUrl);
     ESPhttpUpdate.rebootOnUpdate(1);
     t_httpUpdate_return ret = ESPhttpUpdate.update(updateUrl, SOFT_VERSION);
     //t_httpUpdate_return ret = ESPhttpUpdate.update(updateUrl, ESP.getSketchMD5() );
 
-    Serial.print("return : "); Serial.println(ret);
+    Serial.print(F("return : ")); Serial.println(ret);
     switch (ret) {
       case HTTP_UPDATE_FAILED:
         Serial.printf("HTTP_UPDATE_FAILED Error (%d): %s\n", ESPhttpUpdate.getLastError(), ESPhttpUpdate.getLastErrorString().c_str());
         break;
 
       case HTTP_UPDATE_NO_UPDATES:
-        Serial.println("HTTP_UPDATE_NO_UPDATES");
+        Serial.println(F("HTTP_UPDATE_NO_UPDATES"));
         break;
 
       case HTTP_UPDATE_OK:
-        Serial.println("HTTP_UPDATE_OK");
+        Serial.println(F("HTTP_UPDATE_OK"));
         break;
 
       default:
-        Serial.print("Undefined HTTP_UPDATE Code: "); Serial.println(ret);
+        Serial.print(F("Undefined HTTP_UPDATE Code: ")); Serial.println(ret);
     }
 
     if (displayScreen)
     {
       lcd.setCursor(1, 1);
-      lcd.print("update done  ");
+      lcd.print(F("update done  "));
       lcd.backlight();
     }
 
@@ -2234,7 +2194,7 @@ void logger(String message)
   {
     HTTPClient httpClientPost;
     String urlTemp = BASE_URL;
-    urlTemp       += "log.php";
+    urlTemp       += F("log.php");
     String data    = "message=";
     data          += urlencode(message);
 
@@ -2255,13 +2215,11 @@ void setup()
   node.begin(9600);  // Modbus RTU
   delay(100);
 
-  Serial.println("");
-  Serial.print("Welcome to bicoqueEVSE - "); Serial.println(SOFT_VERSION);
+  Serial.println(F(""));
+  Serial.print(F("Welcome to bicoqueEVSE - ")); Serial.println(SOFT_VERSION);
 
-Serial.print("debug: avant wifi");
   // Scan for wifi network
   WiFi.scanNetworks(true,true);
-Serial.print("debug: apres wifi");
 
 
 
@@ -2272,7 +2230,6 @@ Serial.print("debug: apres wifi");
     digitalWrite(relayOutput, LOW);
   }
 
-Serial.print("debug: apres relais");
 
 
   // Screen Init
@@ -2299,11 +2256,10 @@ Serial.print("debug: apres relais");
 
   lcd.clear();
   lcd.setCursor(0, 0);
-  lcd.print("Booting...");
+  lcd.print(F("Booting..."));
   lcd.setCursor(11, 3);
-  lcd.print("v"); lcd.print(SOFT_VERSION);
+  lcd.print(F("v")); lcd.print(SOFT_VERSION);
 
-Serial.print("debug: apres ecran");
 
 
   // FileSystem
@@ -2313,30 +2269,34 @@ Serial.print("debug: apres ecran");
 
     if (DEBUG)
     {
-      Serial.println("Content of spif FS :");
+      Serial.println(F("Content of spif FS :"));
       Dir dir = SPIFFS.openDir("/");
       while (dir.next())
       {
         File f = dir.openFile("r");
-	Serial.print(dir.fileName());  Serial.print(" : "); Serial.print(f.size()); Serial.println("o");
+	Serial.print(dir.fileName());  Serial.print(F(" : ")); Serial.print(f.size()); Serial.println(F("o"));
         f.close();
       }
     }
 
 
+    // Finish or cancel a write interrupted by a power loss
+    storageRecover("/config.json");
+    storageRecover("/consumption.json");
+
     boolean configFileToCreate = 0;
     // check if we have et config file
     if (SPIFFS.exists("/config.json"))
     {
-      Serial.println("Config.json found. read data");
+      Serial.println(F("Config.json found. read data"));
       configRead(softConfig, "/config.json" );
 
 
       if (softConfig.softName != SOFT_NAME)
       {
-        Serial.println("Not the same softname");
-        Serial.print("Name from configFile : "); Serial.println(softConfig.softName);
-        Serial.print("Name from code       : "); Serial.println(SOFT_NAME);
+        Serial.println(F("Not the same softname"));
+        Serial.print(F("Name from configFile : ")); Serial.println(softConfig.softName);
+        Serial.print(F("Name from code       : ")); Serial.println(SOFT_NAME);
 
         // Create a new config file for this new Soft
         configFileToCreate = 1;
@@ -2366,7 +2326,7 @@ Serial.print("debug: apres ecran");
     }
     else
     {
-      Serial.println("Config.json not found.");
+      Serial.println(F("Config.json not found."));
       configFileToCreate = 1;
     }
 
@@ -2376,7 +2336,7 @@ Serial.print("debug: apres ecran");
       // No config found.
       // Start in AP mode to configure
       // debug create object here
-      Serial.println("Create new config File");
+      Serial.println(F("Create new config File"));
       
       softConfig.wifi.enable     = 1;
       softConfig.wifi.prefered   = 0;
@@ -2392,14 +2352,14 @@ Serial.print("debug: apres ecran");
         softConfig.wifi.list[i].password = "";
       }
 
-      Serial.println("Config.json : load save function");
+      Serial.println(F("Config.json : load save function"));
       configSave();
     }
 
 
     if (SPIFFS.exists("/consumption.json"))
     {
-      Serial.println("Consuption file found. Read data");
+      Serial.println(F("Consumption file found. Read data"));
       dataJsonConsumption = storageRead("/consumption.json");
       DeserializationError jsonError = deserializeJson(jsonConsumption, dataJsonConsumption);
       if (jsonError)
@@ -2412,7 +2372,7 @@ Serial.print("debug: apres ecran");
     }
     else
     {
-      Serial.println("No consuption file found. Create a new one");
+      Serial.println(F("No consumption file found. Create a new one"));
       consumptionLastCharge  = 0;
       consumptionTotal       = 0;
 
@@ -2443,14 +2403,14 @@ Serial.print("debug: apres ecran");
   //
   // Start wifi config  
   wifiSetup();
-  Serial.println("End of wifi config");
+  Serial.println(F("End of wifi config"));
 
 
   // Start the server
   lcd.setCursor(1, 1);
-  lcd.print("load webserver");
+  lcd.print(F("load webserver"));
   lcd.setCursor(1, 2);
-  lcd.print("                 ");
+  lcd.print(F("                 "));
 
   //server.on("/", webRoot);
   server.on("/", web_index);
@@ -2493,10 +2453,10 @@ Serial.print("debug: apres ecran");
 
   if (DEBUG)
   {
-    Serial.print("Http: Server started at http://");
+    Serial.print(F("Http: Server started at http://"));
     Serial.print(ip);
-    Serial.println("/");
-    Serial.print("Status : ");
+    Serial.println(F("/"));
+    Serial.print(F("Status : "));
     Serial.println(WiFi.RSSI());
   }
 
@@ -2505,7 +2465,7 @@ Serial.print("debug: apres ecran");
   {
     if (DEBUG)
     {
-      Serial.print("Internet Connection is UP : ");
+      Serial.print(F("Internet Connection is UP : "));
       Serial.println(internetConnection);
     }
 
@@ -2516,12 +2476,12 @@ Serial.print("debug: apres ecran");
     timeClient.begin();
 
     logger("Starting bicoqueEvse");
-    String messageToLog = "ConsoTotalg : "; messageToLog += consumptionTotal; messageToLog += " - "; messageToLog += SOFT_VERSION ; messageToLog += " "; messageToLog += SOFT_DATE;
+    String messageToLog = "ConsoTotalg : "; messageToLog += consumptionTotal; messageToLog += F(" - "); messageToLog += SOFT_VERSION ; messageToLog += F(" "); messageToLog += SOFT_DATE;
     logger(messageToLog);
   }
 
   lcd.setCursor(1, 1);
-  lcd.print("init EVSE     ");
+  lcd.print(F("init EVSE     "));
 
   // Read EVSE info
   evseWrite("minAmpsValue", 0);
@@ -2563,7 +2523,7 @@ void loop()
   if (internalMode == 1)
   {
     // Menu
-    Serial.println("Enter Menu");
+    Serial.println(F("Enter Menu"));
     getMenu(0);
 
     buttonCounter = 0;
@@ -2577,7 +2537,7 @@ void loop()
     pressButton = checkButton();
     if (pressButton == 1 || pressButton == 2)
     {
-      Serial.print("Chck button : ");
+      Serial.print(F("Check button : "));
       Serial.println(pressButton);
       menuTimerIdle = 0;
       getMenu(pressButton);
@@ -2591,7 +2551,7 @@ void loop()
       menuTimerIdle++;
       if (menuTimerIdle > 600) // 60 sec
       {
-        Serial.println("Exit menu from idle");
+        Serial.println(F("Exit menu from idle"));
         internalMode = 3;
       }
       delay(100);
@@ -2601,7 +2561,7 @@ void loop()
   }
   else if (internalMode == 3)
   {
-    Serial.println("Clear screen");
+    Serial.println(F("Clear screen"));
     internalMode = 0;
     menuTimerIdle = 0;
     sleepModeTimer = 0;
@@ -2621,7 +2581,7 @@ void loop()
   {
     if (sleepMode == 1)
     {
-      Serial.println("Set backlight to on");
+      Serial.println(F("Set backlight to on"));
       lcd.backlight();
       sleepMode = 0;
       return;
@@ -2652,7 +2612,7 @@ void loop()
         else if (evseStatus >= 3) // Charging
         {
           // Need to stop charging.
-          evseWrite("evseStatus", EVSE_DISACTIVE);
+          evseWrite("evseStatus", EVSE_INACTIVE);
         }
       }
       else if (page == 2)
@@ -2735,7 +2695,7 @@ void loop()
 
       unsigned long timestamp = millis(); // We work in milliseconds
       if (timestamp == 0) { timestamp = 1; }
-      float comsumptionInterval = consumptionActual * (float)( timestamp - consumptionLastTime ) / 3600000.0;
+      float consumptionInterval = consumptionActual * (float)( timestamp - consumptionLastTime ) / 3600000.0;
 
       // To always display the last charge consumption
       if (consumptionLastChargeRunning == 0)
@@ -2743,9 +2703,9 @@ void loop()
         consumptionLastChargeRunning  = 1;
         consumptionLastCharge         = 0;
       }
-      consumptionCounter           += comsumptionInterval;
-      int consumptionToAdd          = int(comsumptionInterval + consumptionTotalTemp);
-      consumptionTotalTemp          = comsumptionInterval + consumptionTotalTemp - consumptionToAdd;
+      consumptionCounter           += consumptionInterval;
+      int consumptionToAdd          = int(consumptionInterval + consumptionTotalTemp);
+      consumptionTotalTemp          = consumptionInterval + consumptionTotalTemp - consumptionToAdd;
       consumptionTotal             += consumptionToAdd;
       consumptionLastCharge        += consumptionToAdd;
 
@@ -2764,7 +2724,7 @@ void loop()
 
         if (DEBUG)
         {
-          String messageToLog = "Write.In.Memory.periodic : "; messageToLog += consumptionTotal; messageToLog += "Wh";
+          String messageToLog = "Write.In.Memory.periodic : "; messageToLog += consumptionTotal; messageToLog += F("Wh");
           logger(messageToLog);
         }
       }
@@ -2779,14 +2739,13 @@ void loop()
     {
       consumptionActual   = evseCurrentLimit * AC_POWER ;
 
-      float comsumptionInterval = 0;
+      float consumptionInterval = 0;
       if (consumptionLastTime != 0)
       {
-        comsumptionInterval = consumptionActual * (float)( millis() - consumptionLastTime ) / 3600000.0;
+        consumptionInterval = consumptionActual * (float)( millis() - consumptionLastTime ) / 3600000.0;
       }
 
-      //consumptions[0] += int(consumptionCounter);
-      consumptionTotal    += int(comsumptionInterval + consumptionTotalTemp);
+      consumptionTotal    += int(consumptionInterval + consumptionTotalTemp);
       consumptionCounter   = 0;
       consumptionActual    = 0;
       consumptionLastTime  = 0;
@@ -2800,7 +2759,7 @@ void loop()
       // long consumptionToWrite      = int(consumptionTotal/1000);
       // long consumptionToWriteCents = consumptionTotal - (consumptionToWrite * 1000);
 
-      String messageToLog = "Write.In.Memory.stop.charging : "; messageToLog += consumptionTotal; messageToLog += "Wh ";
+      String messageToLog = "Write.In.Memory.stop.charging : "; messageToLog += consumptionTotal; messageToLog += F("Wh ");
       logger(messageToLog);
     }
   }
@@ -2822,7 +2781,7 @@ void loop()
 
     String messageToLog = "Changing state from ";
     messageToLog += evseStatusBackup;
-    messageToLog += " to ";
+    messageToLog += F(" to ");
     messageToLog += evseStatus;
     logger(messageToLog);
 
@@ -2840,7 +2799,7 @@ void loop()
       }
       else
       {
-        evseWrite("evseStatus", EVSE_DISACTIVE);
+        evseWrite("evseStatus", EVSE_INACTIVE);
       }
     }
 
@@ -2862,7 +2821,7 @@ void loop()
     sleepModeTimer++;
     if (sleepModeTimer > 1200) // 120 sec
     {
-      Serial.println("shutdown light on screen");
+      Serial.println(F("shutdown light on screen"));
       logger("shutdown light on screen");
       lcd.noBacklight();
       sleepModeTimer = 0;
@@ -2872,7 +2831,7 @@ void loop()
   }
 
 
-  //-- To do evry x secs
+  //-- To do every hour
   if ( internetConnection and ((timerPerHourLast + 3600) < timeNow) )
   {
     // No update (and reboot) during a charge. Will be done on a next hour
@@ -2883,7 +2842,7 @@ void loop()
     timeClient.update();
     timerPerHourLast = timeNow;
 
-    // String messageToLog = "Datalog: temp int: "; messageToLog += temperature; messageToLog += " / Temp ext : "; messageToLog += Meteo.temp;
+    // String messageToLog = "Datalog: temp int: "; messageToLog += temperature; messageToLog += F(" / Temp ext : "); messageToLog += Meteo.temp;
     // logger(messageToLog);
   }
 
