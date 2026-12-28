@@ -26,7 +26,7 @@ ModbusMaster232 node(1);
 
 // firmware version
 #define SOFT_NAME "bicoqueEVSE"
-#define SOFT_VERSION "1.5.18"
+#define SOFT_VERSION "1.5.20"
 #define SOFT_DATE "2026-12-28"
 #define EVSE_VERSION 10
 
@@ -147,7 +147,10 @@ int sleepMode      = 0;
 
 // Screen LCD
 // Using ports SDCLK / SDA / SCL / VCC +5V / GND
-LiquidCrystal_I2C lcd(0x27, 20, 4); // set the LCD address to 0x27 for a 20 chars and 4 line display
+#define LCD_ADDR 0x27
+#define LCD_PIN_SDA 4 // D2
+#define LCD_PIN_SCL 5 // D1
+LiquidCrystal_I2C lcd(LCD_ADDR, 20, 4); // set the LCD address to 0x27 for a 20 chars and 4 line display
 
 // Relay install on v3.3 / GND / D5
 int relayOutput = D5; // set to 0 if not used
@@ -1807,6 +1810,260 @@ void wifiCheck()
   }
 }
 
+
+// ********************************************
+// LCD diagnostic : http://<ip>/lcdtest
+// Check the I2C bus (levels, scan with normal and swapped pins), then drive the
+// screen without the library (backlight blink + text). Report is sent as text.
+// ********************************************
+int lcdTestErrors = 0;
+
+// Write one byte to the PCF8574 of the screen. Return the I2C status (0 = ack)
+uint8_t lcdTestWrite(uint8_t addr, uint8_t value)
+{
+  Wire.beginTransmission(addr);
+  Wire.write(value);
+  uint8_t fnret = Wire.endTransmission();
+  if (fnret != 0) { lcdTestErrors++; }
+  return fnret;
+}
+// Send 4 bits to the HD44780 (in the high bits of nibble). Usual PCF8574 wiring : P0=RS P1=RW P2=EN P3=backlight P4-P7=D4-D7
+void lcdTestNibble(uint8_t addr, uint8_t nibble, uint8_t rs)
+{
+  uint8_t value = (nibble & 0xF0) | rs | 0x08;
+  lcdTestWrite(addr, value);
+  lcdTestWrite(addr, value | 0x04);
+  delayMicroseconds(1);
+  lcdTestWrite(addr, value);
+  delayMicroseconds(50);
+}
+void lcdTestSend(uint8_t addr, uint8_t value, uint8_t rs)
+{
+  lcdTestNibble(addr, value & 0xF0, rs);
+  lcdTestNibble(addr, (value << 4) & 0xF0, rs);
+}
+void lcdTestRawInit(uint8_t addr)
+{
+  delay(50);
+  lcdTestWrite(addr, 0x08);
+  delay(100);
+  lcdTestNibble(addr, 0x30, 0); delay(5);
+  lcdTestNibble(addr, 0x30, 0); delay(5);
+  lcdTestNibble(addr, 0x30, 0); delay(1);
+  lcdTestNibble(addr, 0x20, 0);      // 4 bits mode
+  lcdTestSend(addr, 0x28, 0);        // 2 lines, 5x8
+  lcdTestSend(addr, 0x0C, 0);        // display on, no cursor
+  lcdTestSend(addr, 0x01, 0);        // clear
+  delay(3);
+  lcdTestSend(addr, 0x06, 0);        // entry mode
+}
+void lcdTestRawPrint(uint8_t addr, uint8_t row, const char *text)
+{
+  const uint8_t rowOffsets[] = { 0x00, 0x40, 0x14, 0x54 };
+  lcdTestSend(addr, 0x80 | rowOffsets[row & 3], 0);
+  for (uint8_t i = 0; text[i] != 0 && i < 20; i++)
+  {
+    lcdTestSend(addr, text[i], 1);
+  }
+}
+// Scan the I2C bus with the given pins. Return the list of addresses which answer
+String lcdTestScan(int pinSda, int pinScl, int &found, uint8_t &addrFound, int &busErrors)
+{
+  String list;
+  found     = 0;
+  addrFound = 0;
+  busErrors = 0;
+
+  Wire.begin(pinSda, pinScl);
+  for (uint8_t addr = 1; addr < 127; addr++)
+  {
+    Wire.beginTransmission(addr);
+    uint8_t fnret = Wire.endTransmission();
+    if (fnret == 0)
+    {
+      list += F(" 0x"); list += String(addr, HEX);
+      // keep the expected address if it is there, else the first one
+      if (found == 0 || addr == LCD_ADDR) { addrFound = addr; }
+      found++;
+    }
+    else if (fnret == 4)
+    {
+      busErrors++;
+    }
+    yield();
+  }
+  if (found == 0) { list = F(" aucune"); }
+  return list;
+}
+
+// Pull the line low, release it and read it : it only goes back to 1 if something pulls it up
+int lcdTestPullup(int pin)
+{
+  pinMode(pin, OUTPUT);
+  digitalWrite(pin, LOW);
+  delay(2);
+  pinMode(pin, INPUT);
+  delayMicroseconds(500);
+  return digitalRead(pin);
+}
+
+void webLcdTest()
+{
+  int hold = server.arg("hold").toInt();
+  if (hold <= 0 || hold > 30) { hold = 8; }
+
+  String r;
+  r.reserve(2500);
+  r += F("bicoqueEVSE - test ecran LCD - firmware "); r += SOFT_VERSION; r += F("\n");
+  r += F("Config du firmware : adresse 0x"); r += String(LCD_ADDR, HEX); r += F(", SDA=D2 (GPIO4), SCL=D1 (GPIO5)\n\n");
+
+  // ---- 1. levels of the lines, without driving them
+  int levelD2 = lcdTestPullup(LCD_PIN_SDA);
+  int levelD1 = lcdTestPullup(LCD_PIN_SCL);
+  r += F("1. Resistances de tirage : chaque ligne est mise a 0 puis relachee (attendu : remonte a 1, tiree au + par le module ecran)\n");
+  r += F("   D2 (SDA) = "); r += levelD2; r += F("   D1 (SCL) = "); r += levelD1; r += F("\n");
+  if (levelD2 == 0 || levelD1 == 0)
+  {
+    r += F("   => PROBLEME : une ligne ne remonte pas. Ce fil n'arrive pas sur un module ecran alimente (fil coupe, mal branche, ou module sans tirage).\n");
+  }
+  else
+  {
+    r += F("   => ok : les deux fils arrivent sur un module alimente.\n");
+  }
+
+  // ---- 2. scan with the pins of the firmware
+  int foundNormal, errNormal;
+  uint8_t addrNormal;
+  String listNormal = lcdTestScan(LCD_PIN_SDA, LCD_PIN_SCL, foundNormal, addrNormal, errNormal);
+  r += F("\n2. Scan I2C, cablage du firmware (SDA=D2, SCL=D1)\n");
+  r += F("   adresses qui repondent :"); r += listNormal; r += F("\n");
+  r += F("   etat du bus : "); r += Wire.status(); r += F(" (0 = ok), erreurs de bus : "); r += errNormal; r += F("\n");
+
+  // ---- 3. scan with swapped pins
+  int foundSwap, errSwap;
+  uint8_t addrSwap;
+  String listSwap = lcdTestScan(LCD_PIN_SCL, LCD_PIN_SDA, foundSwap, addrSwap, errSwap);
+  r += F("\n3. Scan I2C, fils inverses (SDA=D1, SCL=D2)\n");
+  r += F("   adresses qui repondent :"); r += listSwap; r += F("\n");
+  r += F("   etat du bus : "); r += Wire.status(); r += F(" (0 = ok), erreurs de bus : "); r += errSwap; r += F("\n");
+
+  // ---- 3b. scan on the neighbour pins D3 (GPIO0) and D4 (GPIO2), in case the wires are not on D1/D2
+  const int   otherPins[]  = { LCD_PIN_SCL, LCD_PIN_SDA, 0, 2 };
+  const char* otherNames[] = { "D1", "D2", "D3", "D4" };
+  int     pinSdaFound = -1, pinSclFound = -1;
+  uint8_t addrOther   = 0;
+  r += F("\n3b. Scan I2C sur les autres combinaisons de D1, D2, D3, D4\n");
+  r += F("   tirage : D3 = "); r += lcdTestPullup(0); r += F("  D4 = "); r += lcdTestPullup(2); r += F(" (ces 2 broches ont un tirage sur la carte, 1 est normal)\n");
+  for (int a = 0; a < 4; a++)
+  {
+    for (int b = 0; b < 4; b++)
+    {
+      if (a == b || (a < 2 && b < 2)) { continue; } // D1/D2 pairs already done
+      int found, err;
+      uint8_t addrTmp;
+      String list = lcdTestScan(otherPins[a], otherPins[b], found, addrTmp, err);
+      if (found > 0)
+      {
+        r += F("   SDA="); r += otherNames[a]; r += F(" SCL="); r += otherNames[b]; r += F(" :"); r += list; r += F("\n");
+        if (pinSdaFound < 0) { pinSdaFound = otherPins[a]; pinSclFound = otherPins[b]; addrOther = addrTmp; }
+      }
+    }
+  }
+  if (pinSdaFound < 0) { r += F("   aucune reponse sur ces combinaisons\n"); }
+  pinMode(0, INPUT);
+  pinMode(2, INPUT);
+
+  // ---- verdict on the bus
+  bool    swapped = false;
+  uint8_t addr    = 0;
+  r += F("\n=> Bilan I2C : ");
+  if (foundNormal > 0)
+  {
+    addr = addrNormal;
+    if (addr == LCD_ADDR) { r += F("l'ecran repond a l'adresse et sur les fils attendus. La liaison I2C est bonne.\n"); }
+    else                  { r += F("un module repond, mais PAS a l'adresse du firmware. Adresse a utiliser : 0x"); r += String(addr, HEX); r += F("\n"); }
+  }
+  else if (foundSwap > 0)
+  {
+    addr    = addrSwap;
+    swapped = true;
+    r += F("l'ecran ne repond que fils inverses : SDA et SCL sont croises par rapport au firmware (adresse 0x"); r += String(addr, HEX); r += F(").\n");
+  }
+  else if (pinSdaFound >= 0)
+  {
+    addr = addrOther;
+    r += F("l'ecran repond, mais PAS sur D1/D2 : voir la combinaison de broches au point 3b (adresse 0x"); r += String(addr, HEX); r += F(").\n");
+  }
+  else
+  {
+    r += F("AUCUN module ne repond, sur aucune broche ni dans aucun sens.\n");
+    if (levelD2 == 1 && levelD1 == 1) { r += F("   Les 2 lignes sont pourtant tirees au + : fils presents, mais la puce I2C du module ne repond pas (module HS, ou alimente sous sa tension mini).\n"); }
+    else                              { r += F("   Au moins un fil n'arrive pas au module : verifier les 2 fils D1/D2 et l'alimentation 5V/GND de l'ecran.\n"); }
+  }
+
+  // ---- 4. drive the screen without the library
+  if (addr != 0)
+  {
+    if (foundNormal > 0) { Wire.begin(LCD_PIN_SDA, LCD_PIN_SCL); }
+    else if (swapped)    { Wire.begin(LCD_PIN_SCL, LCD_PIN_SDA); }
+    else                 { Wire.begin(pinSdaFound, pinSclFound); }
+
+    Wire.requestFrom(addr, (uint8_t)1);
+    r += F("\n4. Lecture du port du module : ");
+    if (Wire.available()) { r += F("0x"); r += String(Wire.read(), HEX); r += F("\n"); }
+    else                  { r += F("pas de reponse\n"); }
+
+    lcdTestErrors = 0;
+    for (int i = 0; i < 3; i++)
+    {
+      lcdTestWrite(addr, 0x00); delay(400);
+      lcdTestWrite(addr, 0x08); delay(400);
+    }
+    r += F("5. Retroeclairage : 3 clignotements envoyes, erreurs I2C : "); r += lcdTestErrors; r += F("\n");
+    r += F("   A OBSERVER : l'ecran a-t-il clignote 3 fois ?\n");
+
+    lcdTestErrors = 0;
+    char line[21];
+    lcdTestRawInit(addr);
+    lcdTestRawPrint(addr, 0, "TEST LCD DIRECT");
+    snprintf(line, sizeof(line), "adresse 0x%02x", addr);
+    lcdTestRawPrint(addr, 1, line);
+    lcdTestRawPrint(addr, 2, swapped ? "fils INVERSES" : "fils normaux");
+    lcdTestRawPrint(addr, 3, "ligne 4 ABCDEFGH1234");
+    r += F("6. Texte envoye sans la bibliotheque (4 lignes), erreurs I2C : "); r += lcdTestErrors; r += F("\n");
+    r += F("   A OBSERVER pendant "); r += hold; r += F(" s : 'TEST LCD DIRECT' sur la 1ere ligne ?\n");
+    r += F("   - texte visible : ecran et cablage bons.\n");
+    r += F("   - rectangles pleins ou rien, sans erreur I2C : regler le contraste (potentiometre bleu au dos), ou ecran HS.\n");
+    delay(hold * 1000);
+  }
+
+  // ---- 5. back to the normal display, with the library
+  pinMode(0, INPUT);
+  pinMode(2, INPUT);
+  Wire.begin(LCD_PIN_SDA, LCD_PIN_SCL);
+  lcd.init();
+  lcd.backlight();
+  lcd.setCursor(0, 0);
+  lcd.print(F("TEST LCD LIBRAIRIE"));
+  r += F("\n7. Ecran reinitialise avec la bibliotheque du firmware.\n");
+  r += F("   A OBSERVER pendant "); r += hold; r += F(" s : 'TEST LCD LIBRAIRIE', puis l'affichage normal.\n");
+  if (addr == 0 || swapped || addr != LCD_ADDR || foundNormal == 0)
+  {
+    r += F("   (rien d'attendu ici : l'ecran ne repond pas a l'adresse et sur les broches du firmware)\n");
+  }
+  delay(hold * 1000);
+
+  sleepMode      = 0;
+  sleepModeTimer = 0;
+  screenDefault(page);
+
+  server.send(200, "text/plain", r);
+
+  String messageToLog = "lcdtest: D2="; messageToLog += levelD2; messageToLog += " D1="; messageToLog += levelD1;
+  messageToLog += " normal:"; messageToLog += listNormal; messageToLog += " inverse:"; messageToLog += listSwap;
+  logger(messageToLog);
+}
+
 // --------------------------------
 // Update
 // --------------------------------
@@ -2141,6 +2398,7 @@ void setup()
   server.on("/write", webWrite);
   server.on("/debug", webDebug);
   server.on("/reboot", webReboot);
+  server.on("/lcdtest", webLcdTest);
   server.on("/jsonInfo", webJsonInfo);
   server.on("/api/status", webApiStatus);
   server.on("/api/power", webApiPower);

@@ -215,6 +215,7 @@ Les pages `/` et `/config` ne sont plus dans le firmware : ce sont les fichiers 
 |----------|-------------|
 | `GET /reload` | Recharger les donnees Modbus |
 | `GET /reboot` | Redemarrer l'ESP8266 |
+| `GET /lcdtest` | Diagnostic de l'ecran LCD : test des resistances de tirage sur D1/D2, scan I2C (fils normaux, inverses, puis broches voisines D3/D4), clignotement du retroeclairage et texte de test. Rapport en texte ; `?hold=<s>` regle la duree d'affichage de chaque test (8 s par defaut) |
 
 ---
 
@@ -304,6 +305,14 @@ arduino-cli compile -b esp8266:esp8266:nodemcuv2 .
 | `bicoqueEVSE.ino.nodemcu.bin` | Dernier binaire compile |
 
 Les autres fichiers de `web/` (Bootstrap, jQuery, FontAwesome) datent d'un premier essai et ne sont plus references par les pages.
+
+## Depannage de l'ecran LCD
+
+Ecran retroeclaire mais vide : ouvrir `http://<borne>/lcdtest` (hors charge, le test dure environ 30 s). Le rapport indique :
+
+- si chaque fil de donnees arrive bien sur un module alimente (une ligne qui reste a 0 = fil coupe ou mal branche) ;
+- quelles adresses I2C repondent, et sur quelles broches (adresse differente de `0x27`, fils SDA/SCL croises, mauvaises broches) ;
+- si le module repond, un clignotement du retroeclairage et un texte de test a observer : liaison bonne mais rien de lisible = contraste a regler (potentiometre au dos du module).
 
 ## Limites connues
 
