@@ -302,6 +302,7 @@ arduino-cli compile -b esp8266:esp8266:nodemcuv2 .
 |--------|---------|
 | `bicoqueEVSE.ino` | Firmware (menus LCD, Modbus, WiFi, serveur web, API) |
 | `lib/storage.h` | Lecture / ecriture des fichiers sur SPIFFS |
+| `lib/wifi.h` | Pile WiFi (liste de reseaux, point d'acces, scan et reconnexion), commune aux autres firmwares bicoque : le fichier doit rester identique dans chaque projet |
 | `web/` | Pages servies par la borne : `index.html`, `config.html`, `style.css` |
 | `docs/wiring.png` | Schema de cablage |
 | `bicoqueEVSE.ino.nodemcu.bin` | Dernier binaire compile |

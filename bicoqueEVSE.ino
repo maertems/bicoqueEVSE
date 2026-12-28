@@ -26,27 +26,14 @@ ModbusMaster232 node(1);
 
 // firmware version
 #define SOFT_NAME "bicoqueEVSE"
-#define SOFT_VERSION "1.5.20"
+#define SOFT_VERSION "1.5.21"
 #define SOFT_DATE "2026-12-28"
 #define EVSE_VERSION 10
 
 #define DEBUG 1
 
-// Wifi AP info for configuration
-const char* wifiApSsid = "bicoqueEVSE";
-bool networkEnable      = 1;
-bool internetConnection = 0;
-
-// Wifi retry
-#define WIFI_RETRY_INTERVAL    30000UL   // ms between 2 scans when wifi is down
-#define WIFI_BOOT_SCAN_TIMEOUT 10000UL   // ms max to wait for the scan at boot
-#define WIFI_BOOT_WINDOW       600000UL  // ms of wifi at startup when wifi is disabled into config
-unsigned long wifiLastScan = 0;
-bool wifiScanRunning       = false;
-bool wifiApActive          = false;
-bool wifiBootWindow        = false;
-
-#define WIFINUMBER 3
+// Wifi stack : shared with the other bicoque firmwares, see lib/wifi.h
+#include "lib/wifi.h"
 
 // Update info
 #define BASE_URL "http://esp.bicoque.com/" SOFT_NAME "/"
@@ -60,7 +47,6 @@ const char* webFiles[] = { "/web/index.html", "/web/config.html", "/web/style.cs
 #define WEB_FILES_VERSION "/web/version"  // version of the firmware which downloaded the files
 #define WEB_FILES_TMP "/download.tmp"
 bool webFilesCheckPending = true;         // check (and download if needed) as soon as internet is up
-IPAddress ip;
 
 
 // EVSE info
@@ -104,20 +90,6 @@ NTPClient timeClient(ntpUDP, NTP_SERVER , (NTP_TIME_ZONE * 3600) , 86400000);
 
 
 // config default
-typedef struct configWifiList
-{
-  String ssid;
-  String password;
-};
-typedef struct configWifi 
-{
-  String ssid;
-  String password;
-  boolean enable;
-  int prefered;
-  int nextRecord;
-  configWifiList list[WIFINUMBER];
-};
 typedef struct configEvse 
 {
   boolean autoStart;
@@ -204,59 +176,6 @@ void wifiReset()
   WiFi.mode(WIFI_OFF);
   WiFi.disconnect();
 }
-
-String wifiScan(void)
-{
-  String st;
-  int n = WiFi.scanNetworks();
-  Serial.println(F("scan done"));
-  if (n == 0)
-    Serial.println(F("no networks found"));
-  else
-  {
-    Serial.print(n);
-    Serial.println(F(" networks found"));
-    st = "<ol>";
-    for (int i = 0; i < n; ++i)
-    {
-      // Print SSID and RSSI for each network found
-      st += F("<li>");
-      st += WiFi.SSID(i);
-      st += F(" (");
-      st += WiFi.RSSI(i);
-      st += F(")");
-      st += (WiFi.encryptionType(i) == ENC_TYPE_NONE) ? " " : "*";
-      st += F("</li>");
-      Serial.print(i + 1);
-      Serial.print(F(": "));
-      Serial.print(WiFi.SSID(i));
-      Serial.print(F(" ("));
-      Serial.print(WiFi.RSSI(i));
-      Serial.print(F(")"));
-      Serial.println((WiFi.encryptionType(i) == ENC_TYPE_NONE) ? " " : "*");
-      delay(10);
-    }
-    st += F("</ol>");
-  }
-  Serial.println(F(""));
-  delay(100);
-
-  return st;
-}
-
-int wifiPower()
-{
-  int dBm = WiFi.RSSI();
-  int quality;
-  // dBm to Quality:
-  if (dBm <= -100)     { quality = 0; }
-  else if (dBm >= -50) { quality = 100; }
-  else                 { quality = 2 * (dBm + 100); }
-
-  return quality;
-}
-
-
 
 // ********************************************
 // All Menu Functions
@@ -1386,12 +1305,7 @@ void webInitSetting()
   {
     Serial.print(F("Debug : qsid : "));Serial.println(qsid);
     Serial.print(F("Debug : qpass : "));Serial.println(qpass);
-    softConfig.wifi.list[softConfig.wifi.nextRecord ].ssid     = qsid;
-    softConfig.wifi.list[softConfig.wifi.nextRecord ].password = qpass;
-    softConfig.wifi.prefered                                   = softConfig.wifi.nextRecord;
-    softConfig.wifi.nextRecord ++;
-    if (softConfig.wifi.nextRecord >= WIFINUMBER ) { softConfig.wifi.nextRecord = 0; }
-    softConfig.wifi.enable   = 1;
+    wifiSaveNetwork(softConfig.wifi, qsid, qpass);
     configSave();
 
     content = "{\"Success\":\"saved to eeprom... reset to boot into new wifi\"}";
@@ -1592,221 +1506,31 @@ void webFsWebUpdate()
 // ------------------------------
 // Wifi
 // ------------------------------
-bool wifiConnectSsid(const char* ssid, const char* password)
+// Display and actions on wifi changes (see lib/wifi.h)
+void wifiEventEvse(int event)
 {
-  Serial.println(ssid);
-  WiFi.begin(ssid, password);
-  int c = 0;
-  Serial.println(F("Waiting for Wifi to connect"));
-  while ( c < 80 ) {
-    if (WiFi.status() == WL_CONNECTED) {
-      return true;
-    }
-    delay(500);
-    Serial.print(WiFi.status());
-    c++;
-  }
-  Serial.println(F(""));
-  Serial.println(F("Connect timed out"));
-  return false;
-}
-// Return true if at least one ssid is configured
-bool wifiHasConfig()
-{
-  for (int i = 0; i < WIFINUMBER; i++)
+  switch (event)
   {
-    if (softConfig.wifi.list[i].ssid.length() > 0) { return true; }
-  }
-  return false;
-}
+    case WIFI_EVENT_BOOT_CONNECTING:
+      lcd.setCursor(1, 1);
+      lcd.print(F("wifi settings"));
+      lcd.setCursor(1, 2);
+      lcd.print(F("   connecting..."));
+      break;
 
-// Search a configured ssid into the last scan result. Prefered one first.
-// Return the index into softConfig.wifi.list or -1 if nothing found
-int wifiFindKnownNetwork(int networksFound)
-{
-  int prefered = softConfig.wifi.prefered;
-  if (prefered < 0 || prefered >= WIFINUMBER) { prefered = 0; }
+    case WIFI_EVENT_BOOT_CONNECTED:
+      lcd.print(F(" .. ok"));
+      break;
 
-  for (int k = 0; k < WIFINUMBER; k++)
-  {
-    int i = (prefered + k) % WIFINUMBER;
-    if (softConfig.wifi.list[i].ssid.length() == 0) { continue; }
+    case WIFI_EVENT_BOOT_STANDALONE:
+      lcd.setCursor(1, 2);
+      lcd.print(F("   standalone mode"));
+      break;
 
-    for (int j = 0; j < networksFound; j++)
-    {
-      if (softConfig.wifi.list[i].ssid == WiFi.SSID(j)) { return i; }
-    }
-  }
-  return -1;
-}
-
-// Standalone mode : open the AP used to configure the wifi.
-// STA stay enable to be able to scan and reconnect.
-void wifiStartAp()
-{
-  if (wifiApActive) { return; }
-
-  if (DEBUG) { Serial.println(F("Wifi: start AP mode")); }
-  WiFi.mode(WIFI_AP_STA);
-  WiFi.softAP(wifiApSsid);
-  ip = WiFi.softAPIP();
-  wifiApActive = true;
-}
-void wifiStopAp()
-{
-  if (!wifiApActive) { return; }
-
-  if (DEBUG) { Serial.println(F("Wifi: stop AP mode")); }
-  WiFi.softAPdisconnect(true);
-  wifiApActive = false;
-}
-
-// Called once from setup(). Can block (wait for scan and connection)
-void wifiSetup()
-{
-  if ( DEBUG ) { Serial.println(F("Enter wifi config")); }
-  lcd.setCursor(1, 1);
-  lcd.print(F("wifi settings"));
-  lcd.setCursor(1, 2);
-  lcd.print(F("   connecting..."));
-
-  internetConnection = 0;
-
-  if (softConfig.wifi.enable == 0)
-  {
-    // Enable Wifi for 10 minutes at startup.
-    wifiBootWindow = true;
-  }
-
-  if (wifiHasConfig())
-  {
-    // Wait the end of the scan launched at the beginning of setup()
-    unsigned long scanStart = millis();
-    while (WiFi.scanComplete() == WIFI_SCAN_RUNNING && (millis() - scanStart) < WIFI_BOOT_SCAN_TIMEOUT)
-    {
-      delay(100);
-    }
-    int wifiFound = WiFi.scanComplete();
-    int wifiIndex = -1;
-    if (wifiFound > 0) { wifiIndex = wifiFindKnownNetwork(wifiFound); }
-    WiFi.scanDelete();
-
-    if (DEBUG) { Serial.print(F("Wifi: networks found : ")); Serial.println(wifiFound); }
-
-    if (wifiIndex >= 0)
-    {
-      if (DEBUG) { Serial.print(F("Wifi: Connecting to '")); Serial.print(softConfig.wifi.list[wifiIndex].ssid); Serial.println(F("'")); }
-      WiFi.mode(WIFI_STA);
-      WiFi.hostname(SOFT_NAME);
-      internetConnection = wifiConnectSsid(softConfig.wifi.list[wifiIndex].ssid.c_str(), softConfig.wifi.list[wifiIndex].password.c_str());
-    }
-    else
-    {
-      if (DEBUG) { Serial.println(F("Wifi: no configured ssid found")); }
-    }
-  }
-  else
-  {
-    if (DEBUG) { Serial.println(F("Wifi config not present")); }
-  }
-
-  if (internetConnection)
-  {
-    if (DEBUG) { Serial.println(F("WiFi connected")); }
-    lcd.print(F(" .. ok"));
-    ip = WiFi.localIP();
-  }
-  else
-  {
-    // No wifi for now : standalone mode. wifiCheck() will retry in loop()
-    lcd.setCursor(1, 2);
-    lcd.print(F("   standalone mode"));
-    wifiStartAp();
-    wifiLastScan = millis();
-  }
-}
-
-// Called from loop(). Never block.
-// If wifi is down, scan every WIFI_RETRY_INTERVAL and reconnect as soon as a configured ssid is back.
-void wifiCheck()
-{
-  bool wifiConnected = (WiFi.status() == WL_CONNECTED);
-
-  // Wifi disabled into config : it was only enable for 10 minutes at startup
-  if (softConfig.wifi.enable == 0 && wifiBootWindow && millis() > WIFI_BOOT_WINDOW)
-  {
-    if (DEBUG) { Serial.println(F("Wifi: disabled into config. Shutdown")); }
-    WiFi.mode(WIFI_OFF);
-    WiFi.disconnect();
-
-    wifiBootWindow     = false;
-    wifiScanRunning    = false;
-    wifiApActive       = false;
-    internetConnection = 0;
-    networkEnable      = 0;
-    return;
-  }
-
-  if (wifiConnected)
-  {
-    if (!internetConnection)
-    {
-      // Wifi is back
-      internetConnection = 1;
-      wifiScanRunning    = false;
-      wifiStopAp();
-      ip = WiFi.localIP();
+    case WIFI_EVENT_BACK:
+      // Web pages may be missing or outdated
       webFilesCheckPending = true;
-      if (DEBUG) { Serial.print(F("Wifi: connected. IP : ")); Serial.println(ip); }
-    }
-    return;
-  }
-
-  if (internetConnection)
-  {
-    // Wifi just lost. The SDK try to reconnect by itself, give it one interval before scanning
-    internetConnection = 0;
-    wifiLastScan       = millis();
-    if (DEBUG) { Serial.println(F("Wifi: connection lost")); }
-  }
-
-  // Wifi disabled and startup delay is over : nothing to do
-  if (softConfig.wifi.enable == 0 && !wifiBootWindow) { return; }
-
-  if (!wifiHasConfig())
-  {
-    wifiStartAp();
-    return;
-  }
-
-  if (wifiScanRunning)
-  {
-    int wifiFound = WiFi.scanComplete();
-    if (wifiFound == WIFI_SCAN_RUNNING) { return; }
-
-    wifiScanRunning = false;
-    int wifiIndex = -1;
-    if (wifiFound > 0) { wifiIndex = wifiFindKnownNetwork(wifiFound); }
-    WiFi.scanDelete();
-
-    if (wifiIndex >= 0)
-    {
-      // A configured ssid is visible : connect to it. Result is checked on next calls
-      if (DEBUG) { Serial.print(F("Wifi: ssid found, connecting to '")); Serial.print(softConfig.wifi.list[wifiIndex].ssid); Serial.println(F("'")); }
-      WiFi.hostname(SOFT_NAME);
-      WiFi.begin(softConfig.wifi.list[wifiIndex].ssid.c_str(), softConfig.wifi.list[wifiIndex].password.c_str());
-    }
-    return;
-  }
-
-  if ( (millis() - wifiLastScan) >= WIFI_RETRY_INTERVAL )
-  {
-    // Still no wifi : be sure the AP is up to be able to change config, and scan again
-    wifiStartAp();
-
-    wifiLastScan    = millis();
-    wifiScanRunning = true;
-    WiFi.scanNetworks(true, true);
+      break;
   }
 }
 
@@ -2381,7 +2105,8 @@ void setup()
   // W I F I  part
   //
   // Start wifi config  
-  wifiSetup();
+  wifiEventHandler = wifiEventEvse;
+  wifiSetup(softConfig.wifi);
   Serial.println(F("End of wifi config"));
 
 
@@ -2498,7 +2223,7 @@ void loop()
   int timeNow = timeClient.getEpochTime();
 
   // Check if wifi is not up
-  wifiCheck();
+  wifiCheck(softConfig.wifi);
 
   // If we are in menu
   if (internalMode == 1)

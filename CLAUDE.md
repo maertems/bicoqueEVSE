@@ -8,6 +8,7 @@ L'utilisateur est francophone. Le README existe en deux langues a tenir synchron
 ## Fichiers
 
 - `bicoqueEVSE.ino` : tout le firmware. `lib/storage.h` : fichiers SPIFFS.
+- `lib/wifi.h` : pile WiFi, commune avec les autres firmwares bicoque (bicoqueTeleinfo). Le fichier doit rester identique dans chaque depot : toute correction se fait ici puis se recopie, en changeant `WIFI_STACK_VERSION`. Ce qui est propre a la borne (affichage LCD, pages web) passe par `wifiEventHandler` dans le `.ino`.
 - `web/index.html`, `web/config.html`, `web/style.css` : seule copie des pages. Elles ne sont plus dans le firmware.
 - `bicoqueEVSE.ino.nodemcu.bin` : binaire publie, a regenerer a chaque version.
 
