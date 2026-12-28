@@ -26,8 +26,8 @@ ModbusMaster232 node(1);
 
 // firmware version
 #define SOFT_NAME "bicoqueEVSE"
-#define SOFT_VERSION "1.5.15"
-#define SOFT_DATE "2026-04-08"
+#define SOFT_VERSION "1.5.16"
+#define SOFT_DATE "2026-12-28"
 #define EVSE_VERSION 10
 
 #define DEBUG 1
@@ -36,7 +36,15 @@ ModbusMaster232 node(1);
 const char* wifiApSsid = "bicoqueEVSE";
 bool networkEnable      = 1;
 bool internetConnection = 0;
-int wifiActivationTempo = 1;
+
+// Wifi retry
+#define WIFI_RETRY_INTERVAL    30000UL   // ms between 2 scans when wifi is down
+#define WIFI_BOOT_SCAN_TIMEOUT 10000UL   // ms max to wait for the scan at boot
+#define WIFI_BOOT_WINDOW       600000UL  // ms of wifi at startup when wifi is disabled into config
+unsigned long wifiLastScan = 0;
+bool wifiScanRunning       = false;
+bool wifiApActive          = false;
+bool wifiBootWindow        = false;
 
 #define WIFINUMBER 3
 
@@ -59,6 +67,7 @@ int evseCurrentLimit  = 0;
 int evsePowerOnLimit  = 0;
 int evseHardwareLimit = 0;
 int evseStatus        = 0;
+int evseStatusLast    = 0; // last status handled by loop(). evseStatus can be changed outside (evseReload)
 int evseEnable        = 0;
 int evseStatusCounter = 0;
 int evseConnectionProblem = 0;
@@ -166,12 +175,12 @@ char menuValue[30];
 // current consumptions
 #define AC_POWER 230
 int consumptions[31] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-int consumptionLastTime    = 0;
+unsigned long consumptionLastTime = 0; // millis() of last compute. 0 = not charging
 float consumptionCounter   = 0;
 int consumptionActual      = 0;
 int consumptionTotal       = 0;
 float consumptionTotalTemp = 0;
-int statsLastWrite         = 0;
+unsigned long statsLastWrite      = 0; // millis() of last write
 int consumptionLastCharge  = 0;
 int consumptionLastChargeRunning = 0;
 
@@ -1458,8 +1467,9 @@ function getData()
       const obj = JSON.parse(this.responseText);
       console.log(obj.wifi);
       //document.getElementById("wifi_ssid").innerHTML = obj.wifi.ssid;
-      document.getElementById("wifi_ssid").value = obj.wifi.ssid;
-      document.getElementById("wifi_password").value = obj.wifi.password;
+      var wifiPrefered = obj.wifi.list[obj.wifi.prefered] || {"ssid": "", "password": ""};
+      document.getElementById("wifi_ssid").value = wifiPrefered.ssid;
+      document.getElementById("wifi_password").value = wifiPrefered.password;
       document.getElementById("wifi_enable").checked = obj.wifi.enable;
 
       document.getElementById("evse_autostart").checked = obj.evse.autoStart;
@@ -1544,7 +1554,7 @@ function globalAlreadyStartUpdate()
 function wifiUpdate()
 {
   var xhr = new XMLHttpRequest();
-  var url = "/setting?ssid=" + document.getElementById("wifi_ssid").value + "&pass=" + document.getElementById("wifi_password").value;
+  var url = "/setting?ssid=" + encodeURIComponent(document.getElementById("wifi_ssid").value) + "&pass=" + encodeURIComponent(document.getElementById("wifi_password").value);
 
   xhr.onreadystatechange = function () {
     if (xhr.readyState === 4 && xhr.status === 200) {
@@ -1871,7 +1881,7 @@ bool wifiConnectSsid(const char* ssid, const char* password)
     c++;
   }
   Serial.println("");
-  Serial.println("Connect timed out, opening AP");
+  Serial.println("Connect timed out");
   return false;
 }
 void wifiDisconnect()
@@ -1879,135 +1889,203 @@ void wifiDisconnect()
   WiFi.mode( WIFI_OFF );
 }
 
-bool wifiConnect(String ssid, String password)
+// Return true if at least one ssid is configured
+bool wifiHasConfig()
 {
-    if ( DEBUG ) { Serial.println("Enter wifi config"); }
-    lcd.setCursor(1, 1);
-    lcd.print("wifi settings");
+  for (int i = 0; i < WIFINUMBER; i++)
+  {
+    if (softConfig.wifi.list[i].ssid.length() > 0) { return true; }
+  }
+  return false;
+}
 
-    lcd.setCursor(1, 2);
-    lcd.print("   connecting...");
-    if (DEBUG) { Serial.print("Wifi: Connecting to '"); Serial.print(ssid); Serial.println("'"); }
+// Search a configured ssid into the last scan result. Prefered one first.
+// Return the index into softConfig.wifi.list or -1 if nothing found
+int wifiFindKnownNetwork(int networksFound)
+{
+  int prefered = softConfig.wifi.prefered;
+  if (prefered < 0 || prefered >= WIFINUMBER) { prefered = 0; }
 
-    // Unconnect from AP
-    WiFi.mode(WIFI_AP);
-    WiFi.disconnect();
+  for (int k = 0; k < WIFINUMBER; k++)
+  {
+    int i = (prefered + k) % WIFINUMBER;
+    if (softConfig.wifi.list[i].ssid.length() == 0) { continue; }
 
-    // Connecting to SSID
-    WiFi.mode(WIFI_STA);
-    WiFi.hostname(SOFT_NAME);
-
-    bool wifiConnected = wifiConnectSsid(ssid.c_str(), password.c_str());
-
-    if (wifiConnected)
+    for (int j = 0; j < networksFound; j++)
     {
-      if (DEBUG) { Serial.println("WiFi connected"); }
+      if (softConfig.wifi.list[i].ssid == WiFi.SSID(j)) { return i; }
+    }
+  }
+  return -1;
+}
 
-      lcd.print(" .. ok");
+// Standalone mode : open the AP used to configure the wifi.
+// STA stay enable to be able to scan and reconnect.
+void wifiStartAp()
+{
+  if (wifiApActive) { return; }
 
-      ip = WiFi.localIP();
+  if (DEBUG) { Serial.println("Wifi: start AP mode"); }
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP(wifiApSsid);
+  ip = WiFi.softAPIP();
+  wifiApActive = true;
+}
+void wifiStopAp()
+{
+  if (!wifiApActive) { return; }
 
-      return 1;
+  if (DEBUG) { Serial.println("Wifi: stop AP mode"); }
+  WiFi.softAPdisconnect(true);
+  wifiApActive = false;
+}
+
+// Called once from setup(). Can block (wait for scan and connection)
+void wifiSetup()
+{
+  if ( DEBUG ) { Serial.println("Enter wifi config"); }
+  lcd.setCursor(1, 1);
+  lcd.print("wifi settings");
+  lcd.setCursor(1, 2);
+  lcd.print("   connecting...");
+
+  internetConnection = 0;
+
+  if (softConfig.wifi.enable == 0)
+  {
+    // Enable Wifi for 10 minutes at startup.
+    wifiBootWindow = true;
+  }
+
+  if (wifiHasConfig())
+  {
+    // Wait the end of the scan launched at the begining of setup()
+    unsigned long scanStart = millis();
+    while (WiFi.scanComplete() == WIFI_SCAN_RUNNING && (millis() - scanStart) < WIFI_BOOT_SCAN_TIMEOUT)
+    {
+      delay(100);
+    }
+    int wifiFound = WiFi.scanComplete();
+    int wifiIndex = -1;
+    if (wifiFound > 0) { wifiIndex = wifiFindKnownNetwork(wifiFound); }
+    WiFi.scanDelete();
+
+    if (DEBUG) { Serial.print("Wifi: networks found : "); Serial.println(wifiFound); }
+
+    if (wifiIndex >= 0)
+    {
+      if (DEBUG) { Serial.print("Wifi: Connecting to '"); Serial.print(softConfig.wifi.list[wifiIndex].ssid); Serial.println("'"); }
+      WiFi.mode(WIFI_STA);
+      WiFi.hostname(SOFT_NAME);
+      internetConnection = wifiConnectSsid(softConfig.wifi.list[wifiIndex].ssid.c_str(), softConfig.wifi.list[wifiIndex].password.c_str());
     }
     else
     {
-        lcd.print("  ko");
+      if (DEBUG) { Serial.println("Wifi: no configured ssid found"); }
     }
+  }
+  else
+  {
+    if (DEBUG) { Serial.println("Wifi config not present"); }
+  }
 
-    // If SSID connection failed. Go into AP mode
+  if (internetConnection)
+  {
+    if (DEBUG) { Serial.println("WiFi connected"); }
+    lcd.print(" .. ok");
+    ip = WiFi.localIP();
+  }
+  else
+  {
+    // No wifi for now : standalone mode. wifiCheck() will retry in loop()
     lcd.setCursor(1, 2);
     lcd.print("   standalone mode");
-
-    // Disconnecting from Standard Mode
-    WiFi.mode(WIFI_STA);
-    WiFi.disconnect();
-
-    // Connect to AP mode
-    WiFi.mode(WIFI_AP);
-    WiFi.hostname(SOFT_NAME);
-
-    if (DEBUG) { Serial.println("Wifi config not present. set AP mode"); }
-    WiFi.softAP(wifiApSsid);
-    if (DEBUG) {Serial.println("softap"); }
-
-    ip = WiFi.softAPIP();
-
-    return 0;
+    wifiStartAp();
+    wifiLastScan = millis();
+  }
 }
 
-void wifiCheck(boolean isSetup)
+// Called from loop(). Never block.
+// If wifi is down, scan every WIFI_RETRY_INTERVAL and reconnect as soon as a configured ssid is back.
+void wifiCheck()
 {
-   // Check if we have a delay on wifi to disable it
-   if (wifiActivationTempo > 0 or isSetup)
-   {
-      if ( (wifiActivationTempo < (millis() / 1000)) or isSetup )
-      {
-        if (softConfig.wifi.enable)
-        {
-          // try to reconnect evry 10 mins
-          internetConnection = wifiConnect(softConfig.wifi.list[ softConfig.wifi.prefered ].ssid, softConfig.wifi.list[ softConfig.wifi.prefered ].password);
-          if (internetConnection)
-          {
-            wifiActivationTempo = 0;
-          }
-          else
-          {
-	    // check other wifi found
-            int wifiFound = WiFi.scanComplete();
-            for (int i = 0; i < softConfig.wifi.nextRecord; i++)
-	    {
-		for (int j = 0; j < wifiFound; j++)
-		{
-			//if (strcmp(softConfig.wifi.list[i].ssid, WiFi.SSID(j)))
-			if (softConfig.wifi.list[i].ssid == WiFi.SSID(j) )
-			{
-				internetConnection = wifiConnect(softConfig.wifi.list[i].ssid, softConfig.wifi.list[i].password);
-				if (internetConnection)
-				{
-					break;
-				}
-			}
-		}
-    	    }
+  bool wifiConnected = (WiFi.status() == WL_CONNECTED);
 
-	    if (internetConnection)
-            {
-                wifiActivationTempo = 0;
-            }
-            else
-	    {
-               wifiActivationTempo = (millis() / 1000) + 600;
-	    }
-          }
-        }
-        else
-        {
-          if (isSetup)
-	  {
-            // Enable Wifi for 10 minutes at startup.
-            internetConnection = wifiConnect(softConfig.wifi.list[ softConfig.wifi.prefered ].ssid, softConfig.wifi.list[ softConfig.wifi.prefered ].password);
-            wifiActivationTempo = (millis() / 1000) + 600;
-	  }
-	  else
-	  {
-            // Need to de-active wifi
-            WiFi.mode(WIFI_OFF);
-            WiFi.disconnect();
+  // Wifi disabled into config : it was only enable for 10 minutes at startup
+  if (softConfig.wifi.enable == 0 && wifiBootWindow && millis() > WIFI_BOOT_WINDOW)
+  {
+    if (DEBUG) { Serial.println("Wifi: disabled into config. Shutdown"); }
+    WiFi.mode(WIFI_OFF);
+    WiFi.disconnect();
 
-            wifiActivationTempo = 0;
-            networkEnable       = 0;
-          }
-        }
-      }
-   }
-   else
-   {
-     // if we are connected/ check if are still connected
-     if (WiFi.status() != WL_CONNECTED )
-     { 
-        wifiActivationTempo = (millis() / 1000) + 600;
-     }
-   }
+    wifiBootWindow     = false;
+    wifiScanRunning    = false;
+    wifiApActive       = false;
+    internetConnection = 0;
+    networkEnable      = 0;
+    return;
+  }
+
+  if (wifiConnected)
+  {
+    if (!internetConnection)
+    {
+      // Wifi is back
+      internetConnection = 1;
+      wifiScanRunning    = false;
+      wifiStopAp();
+      ip = WiFi.localIP();
+      if (DEBUG) { Serial.print("Wifi: connected. IP : "); Serial.println(ip); }
+    }
+    return;
+  }
+
+  if (internetConnection)
+  {
+    // Wifi just lost. The SDK try to reconnect by itself, give it one interval before scanning
+    internetConnection = 0;
+    wifiLastScan       = millis();
+    if (DEBUG) { Serial.println("Wifi: connection lost"); }
+  }
+
+  // Wifi disabled and startup delay is over : nothing to do
+  if (softConfig.wifi.enable == 0 && !wifiBootWindow) { return; }
+
+  if (!wifiHasConfig())
+  {
+    wifiStartAp();
+    return;
+  }
+
+  if (wifiScanRunning)
+  {
+    int wifiFound = WiFi.scanComplete();
+    if (wifiFound == WIFI_SCAN_RUNNING) { return; }
+
+    wifiScanRunning = false;
+    int wifiIndex = -1;
+    if (wifiFound > 0) { wifiIndex = wifiFindKnownNetwork(wifiFound); }
+    WiFi.scanDelete();
+
+    if (wifiIndex >= 0)
+    {
+      // A configured ssid is visible : connect to it. Result is checked on next calls
+      if (DEBUG) { Serial.print("Wifi: ssid found, connecting to '"); Serial.print(softConfig.wifi.list[wifiIndex].ssid); Serial.println("'"); }
+      WiFi.hostname(SOFT_NAME);
+      WiFi.begin(softConfig.wifi.list[wifiIndex].ssid.c_str(), softConfig.wifi.list[wifiIndex].password.c_str());
+    }
+    return;
+  }
+
+  if ( (millis() - wifiLastScan) >= WIFI_RETRY_INTERVAL )
+  {
+    // Still no wifi : be sure the AP is up to be able to change config, and scan again
+    wifiStartAp();
+
+    wifiLastScan    = millis();
+    wifiScanRunning = true;
+    WiFi.scanNetworks(true, true);
+  }
 }
 
 // ---------------------------------
@@ -2061,8 +2139,11 @@ void updateCheck(bool displayScreen)
       delay(1000);
     }
   
-    // save power
-    lcd.noBacklight();
+    // save power. Only at boot : do not touch the backlight for periodic check (sleep mode)
+    if (displayScreen)
+    {
+      lcd.noBacklight();
+    }
 
     String updateUrl = UPDATE_URL;
     Serial.println("Check for new update at : "); Serial.println(updateUrl);
@@ -2092,8 +2173,8 @@ void updateCheck(bool displayScreen)
     {
       lcd.setCursor(1, 1);
       lcd.print("update done  ");
+      lcd.backlight();
     }
-    lcd.backlight();
 
 }
 
@@ -2149,7 +2230,7 @@ String urlencode(String str)
 
 void logger(String message)
 {
-  if (softConfig.wifi.enable)
+  if (internetConnection)
   {
     HTTPClient httpClientPost;
     String urlTemp = BASE_URL;
@@ -2268,6 +2349,7 @@ Serial.print("debug: apres ecran");
 		// Change wifi config. Need to set it them in list
 		softConfig.wifi.prefered         = 0;
 		softConfig.wifi.nextRecord       = 1;
+		softConfig.softVersion           = SOFT_VERSION;
       		for (int i=1; i < WIFINUMBER ; i++)
       		{
         		softConfig.wifi.list[i].ssid     = "";
@@ -2360,7 +2442,7 @@ Serial.print("debug: apres ecran");
   // W I F I  part
   //
   // Start wifi config  
-  wifiCheck(1);
+  wifiSetup();
   Serial.println("End of wifi config");
 
 
@@ -2463,7 +2545,8 @@ Serial.print("debug: apres ecran");
     evseWrite("evseStatus", EVSE_ACTIVE);
   }
 
-
+  // Start loop() with the current status : no change to handle at boot
+  evseStatusLast = evseStatus;
 
 }
 
@@ -2474,7 +2557,7 @@ void loop()
   int timeNow = timeClient.getEpochTime();
 
   // Check if wifi is not up
-  wifiCheck(0);
+  wifiCheck();
 
   // If we are in menu
   if (internalMode == 1)
@@ -2591,7 +2674,9 @@ void loop()
 
 
 
-  int evseStatusBackup = evseStatus;
+  // Compare with the last status handled here, and not with the current one :
+  // evseWrite() (button, menu, web) reload evseStatus, and the change must not be lost
+  int evseStatusBackup = evseStatusLast;
   // Check EVSE
   if ( evseStatusCounter < 1 )
   {
@@ -2639,15 +2724,18 @@ void loop()
     if (consumptionLastTime == 0)
     {
       // need to decale all int
-      consumptionLastTime = timeClient.getEpochTime();
+      // Use millis() and not NTP time : NTP time can jump when wifi come back
+      consumptionLastTime = millis();
+      if (consumptionLastTime == 0) { consumptionLastTime = 1; }
       statsLastWrite      = consumptionLastTime;
     }
     else
     {
       consumptionActual   = evseCurrentLimit * AC_POWER ;
 
-      long timestamp = timeClient.getEpochTime(); // We work in seconds
-      float comsumptionInterval = (consumptionActual * ( timestamp - consumptionLastTime ) / 3600.00);
+      unsigned long timestamp = millis(); // We work in milliseconds
+      if (timestamp == 0) { timestamp = 1; }
+      float comsumptionInterval = consumptionActual * (float)( timestamp - consumptionLastTime ) / 3600000.0;
 
       // To always display the last charge consumption
       if (consumptionLastChargeRunning == 0)
@@ -2656,13 +2744,14 @@ void loop()
         consumptionLastCharge         = 0;
       }
       consumptionCounter           += comsumptionInterval;
-      consumptionTotal             += int(comsumptionInterval + consumptionTotalTemp);
-      consumptionTotalTemp          = comsumptionInterval + consumptionTotalTemp - int(comsumptionInterval + consumptionTotalTemp);
-      consumptionLastCharge        += int(comsumptionInterval + consumptionTotalTemp);
+      int consumptionToAdd          = int(comsumptionInterval + consumptionTotalTemp);
+      consumptionTotalTemp          = comsumptionInterval + consumptionTotalTemp - consumptionToAdd;
+      consumptionTotal             += consumptionToAdd;
+      consumptionLastCharge        += consumptionToAdd;
 
       // do not write to often. Life of EEPROM is 100K commit.
       // Write every 10mins
-      if ( (timestamp - statsLastWrite) > 600 )
+      if ( (timestamp - statsLastWrite) > 600000UL )
       {
         // long consumptionToWrite      = int(consumptionTotal/1000);
         // long consumptionToWriteCents = consumptionTotal - (consumptionToWrite * 1000);
@@ -2690,8 +2779,11 @@ void loop()
     {
       consumptionActual   = evseCurrentLimit * AC_POWER ;
 
-      long timestamp = timeClient.getEpochTime(); // We work in seconds
-      float comsumptionInterval = (consumptionActual * ( timestamp - consumptionLastTime ) / 3600.00);
+      float comsumptionInterval = 0;
+      if (consumptionLastTime != 0)
+      {
+        comsumptionInterval = consumptionActual * (float)( millis() - consumptionLastTime ) / 3600000.0;
+      }
 
       //consumptions[0] += int(consumptionCounter);
       consumptionTotal    += int(comsumptionInterval + consumptionTotalTemp);
@@ -2715,6 +2807,9 @@ void loop()
 
 
 
+
+  // From here, this status is handled. If it change below (evseWrite), it will be seen on next loop
+  evseStatusLast = evseStatus;
 
   if (evseStatusBackup != evseStatus)
   {
@@ -2780,7 +2875,11 @@ void loop()
   //-- To do evry x secs
   if ( internetConnection and ((timerPerHourLast + 3600) < timeNow) )
   {
-    updateCheck(0);
+    // No update (and reboot) during a charge. Will be done on a next hour
+    if (evseStatus < 3)
+    {
+      updateCheck(0);
+    }
     timeClient.update();
     timerPerHourLast = timeNow;
 
