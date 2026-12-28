@@ -23,6 +23,16 @@ Controle local et distant d'une borne de recharge [simpleEVSE](http://evracing.c
 | Modbus TX (SoftwareSerial) | GPIO15 | D8 |
 | Modbus RX (SoftwareSerial) | GPIO13 | D7 |
 
+![Schema de cablage](docs/wiring.png)
+
+Details du schema :
+
+- **simpleEVSE** : `Tx` de l'EVSE vers `D7` (RX de l'ESP), `Rx` de l'EVSE vers `D8` (TX de l'ESP), et `GND` commun.
+- **Ecran LCD I2C** : `SCL` sur `D1`, `SDA` sur `D2`, alimentation en 5 V sur `Vin` et `GND`.
+- **Bouton** : entre `D6` et `GND` (resistance de tirage interne, actif a l'etat bas).
+- **Relais** (optionnel) : alimente en `3V3` / `GND`, commande sur `D5`. Il coupe le fil pilote (CP) entre l'EVSE (borne `COM`) et la voiture (borne `NC`) pendant 1 s pour reinitialiser la liaison quand on reactive l'EVSE.
+- Le port serie materiel (`TX`/`RX`, USB) reste libre pour les traces de debug a 115200 bauds.
+
 ## Fonctionnalites
 
 - **Controle local** : demarrer/arreter la charge, regler l'amperage, activer l'autostart via le bouton et l'ecran LCD
@@ -31,7 +41,8 @@ Controle local et distant d'une borne de recharge [simpleEVSE](http://evracing.c
 - **Suivi conso** : consommation en temps reel, par session et cumul total, sauvegarde sur SPIFFS
 - **Multi-WiFi** : jusqu'a 3 reseaux WiFi configures avec priorite et failover automatique
 - **Reconnexion WiFi** : si aucun reseau configure n'est visible (au demarrage ou apres une perte), scan toutes les 30 s et reconnexion automatique des qu'un SSID connu revient ; le point d'acces "bicoqueEVSE" reste ouvert en attendant
-- **OTA** : mise a jour firmware via le serveur distant (appui long > 5s sur le bouton)
+- **OTA** : mise a jour automatique du firmware depuis le serveur distant, au demarrage puis toutes les heures (jamais pendant une charge)
+- **Pages web sur SPIFFS** : telechargees automatiquement depuis le serveur, voir [Pages web](#pages-web-sur-spiffs)
 - **Modbus RTU** : communication serie avec le controleur simpleEVSE (9600 bauds)
 
 ## Statuts EVSE
@@ -55,11 +66,11 @@ L'ESP expose un serveur HTTP sur le **port 80**. Toutes les reponses JSON utilis
 
 | Endpoint | Description |
 |----------|-------------|
-| `GET /` | Dashboard principal |
-| `GET /config` | Page de configuration |
-| `GET /debug` | Page debug avec tous les registres Modbus |
-| `GET /wifi` | Configuration WiFi |
-| `GET /setting` | Page de reglages |
+| `GET /` | Dashboard principal (fichier `/web/index.html` du SPIFFS) |
+| `GET /config` | Page de configuration (fichier `/web/config.html` du SPIFFS) |
+| `GET /debug` | Page debug avec tous les registres Modbus et des formulaires d'ecriture |
+| `GET /wifi` | Liste des reseaux visibles et formulaire de configuration WiFi |
+| `GET /setting?ssid=<ssid>&pass=<mot de passe>` | Enregistre un reseau WiFi, qui devient le reseau prefere |
 
 ### API JSON
 
@@ -69,7 +80,7 @@ Retourne les informations completes de la borne.
 
 ```json
 {
-  "version": "1.5.15",
+  "version": "1.5.18",
   "powerHardwareLimit": 32,
   "powerOn": 16,
   "currentLimit": 10,
@@ -189,7 +200,7 @@ GET /write?relay=toggle
 | `GET /fs/webupdate` | Forcer le telechargement de toutes les pages web |
 | `GET /fs/config` | Fichier `config.json` brut |
 
-### Pages web
+### Pages web sur SPIFFS
 
 Les pages `/` et `/config` ne sont plus dans le firmware : ce sont les fichiers du dossier `web/` de ce depot (`index.html`, `config.html`, `style.css`), stockes dans `/web/` sur le SPIFFS de la borne.
 
@@ -216,6 +227,41 @@ La configuration est stockee dans `/config.json` sur le SPIFFS :
 - **Systeme** : nom du logiciel, version
 
 Au premier demarrage, l'ESP cree un point d'acces WiFi **"bicoqueEVSE"** pour la configuration initiale.
+
+## Fonctionnement
+
+### WiFi
+
+- Au demarrage, la borne scanne les reseaux et se connecte au reseau configure visible (le prefere en premier).
+- Si aucun reseau configure n'est visible, elle ouvre le point d'acces **"bicoqueEVSE"** (sans mot de passe) et relance un scan toutes les 30 s ; des qu'un SSID connu revient, elle s'y connecte et referme le point d'acces.
+- Apres une perte de WiFi : 30 s sont laissees a la reconnexion automatique, puis meme mecanisme.
+- Un SSID masque n'est pas trouve par le scan.
+- Si le WiFi est desactive dans la config, il reste actif 10 minutes apres le demarrage puis est coupe.
+
+### Consommation
+
+- La consommation est **estimee** : limite de courant x 230 V x duree. Ce n'est pas une mesure du courant reel ; une voiture qui tire moins que la limite est surcomptee.
+- Le total et la derniere charge sont sauvegardes dans `/consumption.json` toutes les 10 minutes pendant la charge et a la fin de la charge.
+- Les fichiers sont ecrits dans un fichier temporaire puis remplaces, pour ne rien perdre en cas de coupure de courant.
+
+### Mise a jour du firmware (OTA)
+
+- La borne interroge `http://esp.bicoque.com/bicoqueEVSE/update.php` avec sa version, au demarrage puis toutes les heures. Si le serveur lui propose un binaire, elle le flashe et redemarre.
+- Aucun controle pendant une charge : il est repousse a l'heure suivante.
+- `GET /reboot` force donc un controle immediat.
+- Le serveur heberge aussi `log.php` (journal des evenements envoyes par les bornes) et le dossier `web/`.
+
+### Publier une version
+
+1. Modifier `SOFT_VERSION` et `SOFT_DATE` dans `bicoqueEVSE.ino`.
+2. Compiler (voir ci-dessous) et copier le resultat sous le nom `bicoqueEVSE.ino.nodemcu.bin` a la racine du depot.
+3. Si des pages ont change, deposer d'abord les fichiers de `web/` sur le serveur, dans `bicoqueEVSE/web/`.
+4. Pousser sur `master` et mettre le binaire a disposition du serveur de mise a jour. A partir de la, les bornes se mettent a jour seules au prochain controle.
+5. Au premier demarrage sur la nouvelle version, chaque borne retelecharge les pages web.
+
+### Securite
+
+Le firmware n'a **aucune authentification** : toute machine du reseau peut piloter la charge, ecrire un registre Modbus, lire la configuration (mots de passe WiFi en clair) ou redemarrer la borne. Le point d'acces de secours est ouvert, et la mise a jour se fait en HTTP sans verification. A n'utiliser que sur un reseau de confiance.
 
 ## Compilation
 
@@ -246,6 +292,29 @@ arduino-cli core install esp8266:esp8266@2.7.4 \
 arduino-cli lib install "ArduinoJson@6.21.5" "NTPClient" "LiquidCrystal I2C"
 arduino-cli compile -b esp8266:esp8266:nodemcuv2 .
 ```
+
+## Organisation du depot
+
+| Chemin | Contenu |
+|--------|---------|
+| `bicoqueEVSE.ino` | Firmware (menus LCD, Modbus, WiFi, serveur web, API) |
+| `lib/storage.h` | Lecture / ecriture des fichiers sur SPIFFS |
+| `web/` | Pages servies par la borne : `index.html`, `config.html`, `style.css` |
+| `docs/wiring.png` | Schema de cablage |
+| `bicoqueEVSE.ino.nodemcu.bin` | Dernier binaire compile |
+
+Les autres fichiers de `web/` (Bootstrap, jQuery, FontAwesome) datent d'un premier essai et ne sont plus references par les pages.
+
+## Limites connues
+
+- Pas d'authentification (voir Securite).
+- Consommation estimee et non mesuree.
+- Les lectures Modbus en echec ne sont pas distinguees d'une valeur 0.
+- Tant que le menu LCD est ouvert, le serveur web ne repond pas.
+- Le journal distant (`log.php`) est envoye de facon bloquante : un serveur lent fige la borne quelques secondes.
+- Chaque changement d'intensite ecrit aussi la valeur "au demarrage" de l'EVSE (registre 2000), ce qui use son EEPROM en cas de reglages tres frequents.
+- La page web propose 6 a 32 A, le menu LCD 5 a 30 A.
+- Le firmware ne compile pas avec le core ESP8266 3.x.
 
 ## Exemples d'integration
 
