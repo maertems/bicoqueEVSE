@@ -185,8 +185,18 @@ GET /write?relay=toggle
 | `GET /fs/dir?directory=<path>` | Lister le contenu d'un repertoire |
 | `GET /fs/read?file=<path>` | Lire le contenu d'un fichier |
 | `GET /fs/del?file=<path>` | Supprimer un fichier |
-| `GET /fs/download?file=<path>` | Telecharger un fichier depuis le serveur distant |
+| `GET /fs/download?file=<path>` | Telecharger un fichier depuis le serveur distant (repond `done` ou `error`) |
+| `GET /fs/webupdate` | Forcer le telechargement de toutes les pages web |
 | `GET /fs/config` | Fichier `config.json` brut |
+
+### Pages web
+
+Les pages `/` et `/config` ne sont plus dans le firmware : ce sont les fichiers du dossier `web/` de ce depot (`index.html`, `config.html`, `style.css`), stockes dans `/web/` sur le SPIFFS de la borne.
+
+- La borne les telecharge depuis `http://esp.bicoque.com/bicoqueEVSE/web/` s'ils manquent, et les retelecharge apres chaque changement de version du firmware (controle au demarrage, au retour du WiFi et toutes les heures).
+- Un fichier n'est remplace que si le telechargement est complet (HTTP 200 et taille conforme).
+- Tant que les fichiers ne sont pas la (premiere mise en service sans Internet), `/` et `/config` affichent une page de secours avec un lien vers `/wifi` et vers `/fs/webupdate`.
+- Pour publier une nouvelle page : la deposer sur le serveur, puis appeler `/fs/webupdate` sur la borne (ou attendre la prochaine version du firmware).
 
 ### Autres
 

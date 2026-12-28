@@ -19,8 +19,6 @@
 #include <WiFiUdp.h>
 
 #include "lib/storage.h"
-#include "lib/page_index.h"
-#include "lib/page_config.h"
 
 // Instantiate ModbusMaster object as slave ID 1
 ModbusMaster232 node(1);
@@ -28,7 +26,7 @@ ModbusMaster232 node(1);
 
 // firmware version
 #define SOFT_NAME "bicoqueEVSE"
-#define SOFT_VERSION "1.5.17"
+#define SOFT_VERSION "1.5.18"
 #define SOFT_DATE "2026-12-28"
 #define EVSE_VERSION 10
 
@@ -56,6 +54,12 @@ bool wifiBootWindow        = false;
 
 // Web server info
 ESP8266WebServer server(80);
+
+// Web pages : stored on SPIFFS, downloaded from BASE_URL when missing or after a firmware update
+const char* webFiles[] = { "/web/index.html", "/web/config.html", "/web/style.css" };
+#define WEB_FILES_VERSION "/web/version"  // version of the firmware which downloaded the files
+#define WEB_FILES_TMP "/download.tmp"
+bool webFilesCheckPending = true;         // check (and download if needed) as soon as internet is up
 IPAddress ip;
 
 
@@ -1400,27 +1404,57 @@ void webInitSetting()
 }
 
 
+// Page sent when the web files are not (yet) on SPIFFS
+const char PAGE_FALLBACK[] PROGMEM = R"rawliteral(<!DOCTYPE html>
+<html>
+<head><meta name="viewport" content="width=device-width, initial-scale=1"><title>bicoqueEVSE</title></head>
+<body style="font-family: sans-serif; margin: 20px;">
+<h2>bicoqueEVSE</h2>
+<p>Les pages web ne sont pas installees sur la borne.</p>
+<p>La borne reste pilotable avec le bouton et l'API.</p>
+<ul>
+<li><a href="/wifi">Configurer le wifi</a></li>
+<li><a href="/fs/webupdate">Telecharger les pages web</a> (connexion internet necessaire)</li>
+<li><a href="/debug">Debug</a></li>
+<li><a href="/jsonInfo">Etat (json)</a></li>
+</ul>
+</body>
+</html>
+)rawliteral";
+
+// Send a page stored on SPIFFS, or the fallback page if the file is not there
+void webPage(const char *fileName)
+{
+  File file = SPIFFS.open(fileName, "r");
+  if (file && file.size() > 0)
+  {
+    server.streamFile(file, "text/html");
+    file.close();
+    return;
+  }
+  if (file) { file.close(); }
+
+  server.send_P(200, "text/html", PAGE_FALLBACK);
+}
 void web_config()
 {
-  server.send_P(200, "text/html", PAGE_CONFIG);
+  webPage("/web/config.html");
 }
-
-
-
-
-
 void web_index()
 {
-  server.send_P(200, "text/html", PAGE_INDEX);
+  webPage("/web/index.html");
 }
 
 
 // Storage webserver functions
-void updateWebServerFile(String fileName)
+// Download a file from BASE_URL to SPIFFS.
+// The previous file is replaced only if the download is complete.
+bool updateWebServerFile(String fileName)
 {
     HTTPClient httpClient;
     String urlTemp = BASE_URL;
-    urlTemp += fileName;
+    if (fileName.startsWith("/")) { urlTemp += fileName.substring(1); }
+    else                          { urlTemp += fileName; }
 
     if (DEBUG)
     {
@@ -1429,18 +1463,63 @@ void updateWebServerFile(String fileName)
 
     httpClient.begin(urlTemp);
     int httpResponseCode = httpClient.GET();
-    if (httpResponseCode > 0)
+    if (httpResponseCode != HTTP_CODE_OK)
     {
-      Serial.print(F("Size from file : ")); Serial.println(httpClient.getSize());
-
-      File file = SPIFFS.open(fileName, "w");
-      int bytesWritten = httpClient.writeToStream(&file);
-      file.close();
+      Serial.print(F("Download failed. Http code : ")); Serial.println(httpResponseCode);
       httpClient.end();
-
-      Serial.print(F("BytesWritten : ")); Serial.println(bytesWritten);
-
+      return false;
     }
+
+    int sizeExpected = httpClient.getSize(); // -1 if the server does not give it
+    Serial.print(F("Size from file : ")); Serial.println(sizeExpected);
+
+    File file = SPIFFS.open(WEB_FILES_TMP, "w");
+    if (!file)
+    {
+      httpClient.end();
+      return false;
+    }
+    int bytesWritten = httpClient.writeToStream(&file);
+    file.close();
+    httpClient.end();
+
+    Serial.print(F("BytesWritten : ")); Serial.println(bytesWritten);
+
+    if (bytesWritten <= 0 || (sizeExpected >= 0 && bytesWritten != sizeExpected))
+    {
+      // Incomplete : keep the previous file
+      SPIFFS.remove(WEB_FILES_TMP);
+      return false;
+    }
+
+    SPIFFS.remove(fileName);
+    return SPIFFS.rename(WEB_FILES_TMP, fileName);
+}
+
+// Download the web files which are missing. All of them if force is set,
+// or if they were downloaded by another version of the firmware.
+// Return true if all the files are there.
+bool webFilesUpdate(bool force)
+{
+  String versionFiles = storageRead(WEB_FILES_VERSION);
+  versionFiles.trim();
+  bool refresh = force || (versionFiles != SOFT_VERSION);
+  bool allOk   = true;
+
+  for (unsigned int i = 0; i < NUMITEMS(webFiles); i++)
+  {
+    if (refresh || !SPIFFS.exists(webFiles[i]))
+    {
+      if (!updateWebServerFile(webFiles[i])) { allOk = false; }
+    }
+  }
+
+  if (allOk && versionFiles != SOFT_VERSION)
+  {
+    storageWrite(WEB_FILES_VERSION, SOFT_VERSION);
+  }
+
+  return allOk;
 }
 
 void webFsDir()
@@ -1468,8 +1547,26 @@ void webFsDownload()
 {
   String file    = server.arg("file");
 
-  updateWebServerFile(file);
-  server.send(200, "text/html", "done");
+  if (updateWebServerFile(file))
+  {
+    server.send(200, "text/html", "done");
+  }
+  else
+  {
+    server.send(500, "text/html", "error");
+  }
+}
+void webFsWebUpdate()
+{
+  // Force the download of all the web files
+  if (webFilesUpdate(true))
+  {
+    server.send(200, "text/html", "done. <a href='/'>Retour</a>");
+  }
+  else
+  {
+    server.send(500, "text/html", "error. <a href='/'>Retour</a>");
+  }
 }
 
 
@@ -1656,6 +1753,7 @@ void wifiCheck()
       wifiScanRunning    = false;
       wifiStopAp();
       ip = WiFi.localIP();
+      webFilesCheckPending = true;
       if (DEBUG) { Serial.print(F("Wifi: connected. IP : ")); Serial.println(ip); }
     }
     return;
@@ -2056,6 +2154,7 @@ void setup()
   server.on("/fs/read", webFsRead);
   server.on("/fs/del", webFsDel);
   server.on("/fs/download", webFsDownload);
+  server.on("/fs/webupdate", webFsWebUpdate);
 
   server.serveStatic("/web/", SPIFFS, "/web/");
 
@@ -2455,6 +2554,14 @@ void loop()
   }
 
 
+  // Web files : download them if they are missing or from another version
+  if (webFilesCheckPending && internetConnection)
+  {
+    webFilesCheckPending = false;
+    webFilesUpdate(false);
+  }
+
+
   //-- To do every hour
   if ( internetConnection and ((timerPerHourLast + 3600) < timeNow) )
   {
@@ -2465,6 +2572,7 @@ void loop()
     }
     timeClient.update();
     timerPerHourLast = timeNow;
+    webFilesCheckPending = true;
 
     // String messageToLog = "Datalog: temp int: "; messageToLog += temperature; messageToLog += F(" / Temp ext : "); messageToLog += Meteo.temp;
     // logger(messageToLog);
